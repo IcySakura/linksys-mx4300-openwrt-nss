@@ -1,17 +1,17 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 13:18:42 -0800
-Subject: [PATCH 2/4] nss-wifi-drv: enable NSS Core 1 boot and C2C pairing
+Subject: [PATCH 1/3] nss-wifi-drv: enable NSS Core 1 boot and C2C pairing
 
 Enable the &nss1 DT node on Linksys MX4300 and extend nss-wifi-drv to support booting Core 1 independently of Core 0 (without touching EDMA, PPE, or Wi-Fi), with per-core buffer pool sizing, locked shared misc_reset updates, and automatic bidirectional C2C queue pairing plus /sys/kernel/debug/<core>/c2c diagnostics.
 ---
  package/kernel/nss-wifi-drv/src/nss_core.c    | 474 +++++++++++++-----
- package/kernel/nss-wifi-drv/src/nss_drv.h     |  22 +-
+ package/kernel/nss-wifi-drv/src/nss_drv.h     |  23 +-
  package/kernel/nss-wifi-drv/src/nss_meminfo.c |   5 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |   3 +
- package/kernel/nss-wifi-drv/src/nss_ring.c    |   7 +-
+ package/kernel/nss-wifi-drv/src/nss_ring.c    |  45 +-
  .../linux/qualcommax/dts/ipq8174-mx4300.dts   |   9 +
- 6 files changed, 401 insertions(+), 119 deletions(-)
+ 6 files changed, 432 insertions(+), 127 deletions(-)
 
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
 index b59f15c5fe..582dcea986 100644
@@ -738,7 +738,7 @@ index b59f15c5fe..582dcea986 100644
  }
  
 diff --git a/package/kernel/nss-wifi-drv/src/nss_drv.h b/package/kernel/nss-wifi-drv/src/nss_drv.h
-index 869c685000..fdca2a951e 100644
+index 869c685000..7240140113 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_drv.h
 +++ b/package/kernel/nss-wifi-drv/src/nss_drv.h
 @@ -71,7 +71,9 @@
@@ -773,7 +773,15 @@ index 869c685000..fdca2a951e 100644
  /* The base virtual-device node, where the firmware keeps settings that
   * belong to every virtual device rather than to one of them.
   */
-@@ -374,6 +384,7 @@ struct nss_core {
+@@ -261,6 +271,7 @@ struct nss_skb_cb {
+ 	dma_addr_t dma;
+ 	bool tx;	/* a frame handed down, not a buffer handed over */
+ 	bool bidir;	/* mapped both ways: the firmware may hand it back filled */
++	u8 core_id;	/* core whose lent-buffer table owns this skb */
+ 	u32 slot;	/* where the lent-buffer table holds this one */
+ };
+ 
+@@ -374,6 +385,7 @@ struct nss_core {
  	const struct nss_soc *soc;
  	const struct nss_fw_line *fw;
  	void __iomem *nphys;
@@ -781,7 +789,7 @@ index 869c685000..fdca2a951e 100644
  	void __iomem *qgic;
  	void __iomem *imem;
  	void __iomem *misc_reset;
-@@ -475,6 +486,12 @@ struct nss_core {
+@@ -475,6 +487,12 @@ struct nss_core {
  	u32 load_inst_max;
  	u32 load_samples;
  
@@ -794,7 +802,7 @@ index 869c685000..fdca2a951e 100644
  	struct clk_bulk_data clks[];
  };
  
-@@ -488,8 +505,11 @@ void nss_pbuf_pool_free(struct nss_core *core);
+@@ -488,8 +506,11 @@ void nss_pbuf_pool_free(struct nss_core *core);
  void nss_core_stop(struct nss_core *core);
  void nss_core_fault(struct nss_core *core);
  void nss_core_resume(struct nss_core *core);
@@ -851,7 +859,7 @@ index 33ec53a945..bc3aab2aec 100644
  }
  
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ring.c b/package/kernel/nss-wifi-drv/src/nss_ring.c
-index ada234ef6b..af2970bf19 100644
+index ada234ef6b..b81c6abffa 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_ring.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_ring.c
 @@ -177,6 +177,11 @@ static void nss_notify_recv(struct nss_core *core,
@@ -866,7 +874,103 @@ index ada234ef6b..af2970bf19 100644
  	nss_flow_notify(ncm, desc->payload_len);
  
  	if (nss_wifili_is_soc(ncm->interface))
-@@ -899,7 +904,7 @@ int nss_rings_start(struct nss_core *core)
+@@ -280,6 +285,7 @@ int nss_data_send(struct nss_core *core, struct sk_buff *skb, u32 if_num,
+ 	}
+ 	NSS_SKB_CB(skb)->slot = slot;
+ 	NSS_SKB_CB(skb)->bidir = bidir;
++	NSS_SKB_CB(skb)->core_id = core->id;
+ 
+ 	scoped_guard(spinlock_bh, &ring->lock) {
+ 		next = (ring->hlos_index + 1) & (NSS_RING_ENTRIES - 1);
+@@ -635,6 +641,7 @@ static int nss_refill(struct nss_core *core, int budget)
+ 			break;
+ 		}
+ 		NSS_SKB_CB(skb)->slot = ret;
++		NSS_SKB_CB(skb)->core_id = core->id;
+ 
+ 		desc = &ring->desc[ring->hlos_index];
+ 		desc->buffer = dma;
+@@ -703,6 +710,7 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
+ 	u32 nss_index, count;
+ 	int done = 0;
+ 	int qid;
++	bool peer_reclaimed = false;
+ 
+ 	/* Ring 0 carries buffers the firmware is giving back unused; rings 1
+ 	 * to 4 are the four data queues.
+@@ -765,7 +773,11 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
+ 			 * before any of it is believed.
+ 			 */
+ 			} else if (NSS_SKB_CB(skb)->tx) {
+-				if (!nss_lent_claim(core, NSS_SKB_CB(skb)->slot, skb)) {
++				struct nss_core *owner = nss_core_get(NSS_SKB_CB(skb)->core_id);
++
++				if (!owner)
++					owner = core;
++				if (!nss_lent_claim(owner, NSS_SKB_CB(skb)->slot, skb)) {
+ 					core->tx_dup++;
+ 					dev_warn_ratelimited(core->dev,
+ 							     "tx buffer returned twice: q %d type %u if %u\n",
+@@ -773,29 +785,38 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
+ 							     desc->interface_num);
+ 					goto next;
+ 				}
+-				atomic64_inc(&core->tx_done);
++				atomic64_inc(&owner->tx_done);
+ 				/* A frame sent to a host-side node that the
+ 				 * firmware did not route comes back in its own
+ 				 * buffer, as a packet rather than a completion.
+ 				 */
+-				if (nss_redir_recv(core, desc, skb))
++				if (nss_redir_recv(owner, desc, skb))
+ 					goto next;
+-				dma_unmap_single(core->dev, NSS_SKB_CB(skb)->dma,
++				dma_unmap_single(owner->dev, NSS_SKB_CB(skb)->dma,
+ 						 skb_end_pointer(skb) - skb->head,
+ 						 nss_tx_dir(skb));
+ 				dev_kfree_skb_any(skb);
+ 			} else {
+-				/* Before the stack owns the buffer and its cb. */
+-				if (!nss_lent_claim(core, NSS_SKB_CB(skb)->slot, skb)) {
++				struct nss_core *owner = nss_core_get(NSS_SKB_CB(skb)->core_id);
++
++				if (!owner)
++					owner = core;
++				/* Before the stack owns the buffer and its cb.
++				 * Buffers arriving via C2C belong to the peer
++				 * core's lent table and empty-buffer pool.
++				 */
++				if (!nss_lent_claim(owner, NSS_SKB_CB(skb)->slot, skb)) {
+ 					atomic64_inc(&core->rx_desync);
+ 					goto next;
+ 				}
+-				atomic_dec(&core->buffers_queued);
++				atomic_dec(&owner->buffers_queued);
++				if (owner != core)
++					peer_reclaimed = true;
+ 				if (nss_redir_recv(core, desc, skb) ||
+ 				    nss_mesh_recv(core, napi, desc, skb) ||
+ 				    nss_data_recv(core, napi, desc, skb))
+ 					goto next;
+-				dma_unmap_single(core->dev, NSS_SKB_CB(skb)->dma,
++				dma_unmap_single(owner->dev, NSS_SKB_CB(skb)->dma,
+ 						 NSS_EMPTY_BUFFER_ALLOC,
+ 						 DMA_FROM_DEVICE);
+ 				nss_ext_take(core, desc, skb);
+@@ -820,6 +841,12 @@ next:
+ 	 * firmware's, which takes whatever it is offered.
+ 	 */
+ 	nss_refill(core, NSS_RING_ENTRIES);
++	if (peer_reclaimed) {
++		struct nss_core *peer = nss_core_get(core->id ^ 1);
++
++		if (peer && READ_ONCE(peer->running))
++			nss_refill(peer, NSS_RING_ENTRIES);
++	}
+ 
+ 	if (done < budget) {
+ 		napi_complete(napi);
+@@ -899,7 +926,7 @@ int nss_rings_start(struct nss_core *core)
  	/* Empty buffers fill the table up to the pool ceiling, so transmitted
  	 * frames need room of their own beside them.
  	 */

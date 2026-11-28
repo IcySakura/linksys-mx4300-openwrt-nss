@@ -1,18 +1,18 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 13:24:03 -0800
-Subject: [PATCH 3/4] nss-wifi-drv: initialize EIP-197 and nss_crypto_cmn on
+Subject: [PATCH 2/3] nss-wifi-drv: initialize EIP-197 and nss_crypto_cmn on
  Core 1
 
 Add the MX4300 EIP-197 DT node (0x39880000, crypto clocks) and implement EIP-197 hardware initialization (reset, HIA/PE/FRC/TRC/FLUE setup, kernel CSPRNG seeding, ifpp/ipue/ofpp/opue firmware loading) and Core 1 nss_crypto_cmn context management with /sys/kernel/debug/39400000.nss/crypto diagnostics.
 ---
  package/kernel/nss-wifi-drv/src/Makefile      |   6 +-
  package/kernel/nss-wifi-drv/src/nss_core.c    |  23 +-
- package/kernel/nss-wifi-drv/src/nss_crypto.c  | 988 ++++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_crypto.c  | 990 ++++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_crypto.h  |  60 ++
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   2 +
  .../linux/qualcommax/dts/ipq8174-mx4300.dts   |  13 +
- 6 files changed, 1088 insertions(+), 4 deletions(-)
+ 6 files changed, 1090 insertions(+), 4 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_crypto.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_crypto.h
 
@@ -104,10 +104,10 @@ index 582dcea986..9e258c3025 100644
  				    &nss_wifili_fops);
 diff --git a/package/kernel/nss-wifi-drv/src/nss_crypto.c b/package/kernel/nss-wifi-drv/src/nss_crypto.c
 new file mode 100644
-index 0000000000..6db7c4cdc4
+index 0000000000..1e2740becb
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_crypto.c
-@@ -0,0 +1,988 @@
+@@ -0,0 +1,990 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* EIP-197 hardware initialization and Core 1 nss_crypto_cmn management.
 + *
@@ -1066,7 +1066,7 @@ index 0000000000..6db7c4cdc4
 +	    NSS_INTERFACE_NUM_GET(ncm->interface) != NSS_INTERFACE_CRYPTO)
 +		return;
 +	if (ncm->type != NSS_CRYPTO_CMN_MSG_SYNC_NODE_STATS ||
-+	    len < offsetofend(struct nss_crypto_cmn_msg, msg.stats))
++	    len < offsetofend(struct nss_crypto_cmn_msg, msg.stats.nstats))
 +		return;
 +
 +	m = container_of_const(ncm, struct nss_crypto_cmn_msg, cm);
@@ -1074,8 +1074,10 @@ index 0000000000..6db7c4cdc4
 +	nss_crypto.rx_bytes += m->msg.stats.nstats.rx_bytes;
 +	nss_crypto.tx_pkts += m->msg.stats.nstats.tx_packets;
 +	nss_crypto.tx_bytes += m->msg.stats.nstats.tx_bytes;
-+	nss_crypto.fail_ctx += m->msg.stats.fail_ctx;
-+	nss_crypto.fail_dma += m->msg.stats.fail_dma;
++	if (len >= offsetofend(struct nss_crypto_cmn_msg, msg.stats)) {
++		nss_crypto.fail_ctx += m->msg.stats.fail_ctx;
++		nss_crypto.fail_dma += m->msg.stats.fail_dma;
++	}
 +}
 +
 +void nss_crypto_print(struct seq_file *s)
@@ -1163,7 +1165,7 @@ index 0000000000..31880572c9
 +
 +#endif /* __NSS_CRYPTO_H */
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ring.c b/package/kernel/nss-wifi-drv/src/nss_ring.c
-index af2970bf19..76705dc5a9 100644
+index b81c6abffa..c77cc43908 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_ring.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_ring.c
 @@ -22,6 +22,7 @@

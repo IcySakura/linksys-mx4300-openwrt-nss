@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 13:35:20 -0800
-Subject: [PATCH 4/4] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
+Subject: [PATCH 3/3] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
  and C2C
 
 ---
@@ -11,11 +11,11 @@ Subject: [PATCH 4/4] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
  package/kernel/nss-wifi-drv/src/nss_flow.c    |   45 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |    5 +
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 1832 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 1854 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   41 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |    5 +-
- 10 files changed, 1986 insertions(+), 15 deletions(-)
+ 10 files changed, 2008 insertions(+), 15 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -306,10 +306,10 @@ index 1b3759bd42..543d930838 100644
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..eff237b99b
+index 0000000000..7226538374
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,1832 @@
+@@ -0,0 +1,1854 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -597,6 +597,12 @@ index 0000000000..eff237b99b
 +	u64 inner_tx_bytes;
 +	u64 outer_rx_pkts;
 +	u64 outer_rx_bytes;
++	u64 fw_exceptioned;
++	u64 fw_dropped;
++	u64 fw_fail_sa;
++	u64 fw_fail_flow;
++	u64 fw_fail_transform;
++	u64 fw_fail_crypto;
 +	u64 inner_except_rx;
 +	u64 outer_except_rx;
 +	u64 mdata_encap_tx;
@@ -1506,8 +1512,12 @@ index 0000000000..eff237b99b
 +	if (!is_inner && !is_outer)
 +		return false;
 +
-+	dma_unmap_single(core->dev, desc->buffer, NSS_EMPTY_BUFFER_ALLOC,
-+			 DMA_FROM_DEVICE);
++	{
++		struct nss_core *owner = nss_core_get(NSS_SKB_CB(skb)->core_id);
++
++		dma_unmap_single(owner ? owner->dev : core->dev, desc->buffer,
++				 NSS_EMPTY_BUFFER_ALLOC, DMA_FROM_DEVICE);
++	}
 +
 +	if (end > NSS_EMPTY_BUFFER_ALLOC || desc->payload_len < sizeof(struct iphdr)) {
 +		dev_kfree_skb_any(skb);
@@ -1633,6 +1643,14 @@ index 0000000000..eff237b99b
 +		nss_ipsec.outer_rx_pkts += m->msg.ctx_sync.stats.cmn_stats.rx_packets;
 +		nss_ipsec.outer_rx_bytes += m->msg.ctx_sync.stats.cmn_stats.rx_bytes;
 +	}
++
++	nss_ipsec.fw_exceptioned += m->msg.ctx_sync.stats.exceptioned;
++	nss_ipsec.fw_dropped += m->msg.ctx_sync.stats.dropped;
++	nss_ipsec.fw_fail_sa += m->msg.ctx_sync.stats.fail_sa;
++	nss_ipsec.fw_fail_flow += m->msg.ctx_sync.stats.fail_flow;
++	nss_ipsec.fw_fail_transform += m->msg.ctx_sync.stats.fail_transform;
++	nss_ipsec.fw_fail_crypto += m->msg.ctx_sync.stats.fail_pbuf_crypto +
++				    m->msg.ctx_sync.stats.fail_queue_crypto;
 +}
 +
 +bool nss_ipsec_owns(int ifindex)
@@ -2067,6 +2085,10 @@ index 0000000000..eff237b99b
 +	seq_printf(s, "fw_inner_tx: %llu pkts %llu bytes  fw_outer_rx: %llu pkts %llu bytes\n",
 +		   nss_ipsec.inner_tx_pkts, nss_ipsec.inner_tx_bytes,
 +		   nss_ipsec.outer_rx_pkts, nss_ipsec.outer_rx_bytes);
++	seq_printf(s, "fw_stats: except %llu drop %llu fail_sa %llu fail_flow %llu fail_xform %llu fail_crypto %llu\n",
++		   nss_ipsec.fw_exceptioned, nss_ipsec.fw_dropped,
++		   nss_ipsec.fw_fail_sa, nss_ipsec.fw_fail_flow,
++		   nss_ipsec.fw_fail_transform, nss_ipsec.fw_fail_crypto);
 +	seq_printf(s, "host: mdata_tx %llu drop %llu except_in %llu except_out %llu\n",
 +		   nss_ipsec.mdata_encap_tx, nss_ipsec.mdata_encap_drop,
 +		   nss_ipsec.inner_except_rx, nss_ipsec.outer_except_rx);
@@ -2211,7 +2233,7 @@ index bc3aab2aec..2eb38b6697 100644
  	return nss_wifili_probe(core, s);
  }
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ring.c b/package/kernel/nss-wifi-drv/src/nss_ring.c
-index 76705dc5a9..f26ea1dbbe 100644
+index c77cc43908..0c870c1864 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_ring.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_ring.c
 @@ -23,6 +23,7 @@
@@ -2230,10 +2252,10 @@ index 76705dc5a9..f26ea1dbbe 100644
  
  	if (core->id != 0)
  		return;
-@@ -798,7 +800,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
- 					goto next;
- 				}
- 				atomic_dec(&core->buffers_queued);
+@@ -814,7 +816,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
+ 				atomic_dec(&owner->buffers_queued);
+ 				if (owner != core)
+ 					peer_reclaimed = true;
 -				if (nss_redir_recv(core, desc, skb) ||
 +				if (nss_ipsec_recv(core, napi, desc, skb) ||
 +				    nss_redir_recv(core, desc, skb) ||
