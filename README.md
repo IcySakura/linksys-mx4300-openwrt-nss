@@ -81,8 +81,13 @@ published images from, and adds:
   pairing, EIP-197 hardware crypto, and inline XFRM IPsec offload. Test live
   with `echo 1 > /sys/kernel/debug/39400000.nss/boot` or enable on boot with
   `uci set nss-wifi.general.core1='1'; uci commit nss-wifi`. Inspect status via
-  `/sys/kernel/debug/39400000.nss/{c2c,crypto,ipsec}` (experimental, awaiting
-  hardware verification).
+  `/sys/kernel/debug/39400000.nss/{c2c,crypto,ipsec}`.
+- **IKEv2/IPsec VPN Manager** (`mx4300-ikev2`, `luci-app-mx4300-ikev2` in
+  `extended`): *VPN → IKEv2 VPN* manages a route-based XFRM strongSwan IKEv2
+  server with simple and advanced settings, on-router ECDSA P-256 CA/PKI,
+  one-click Apple `.mobileconfig` (Split On-Demand & Full) and PKCS#12 exports,
+  CRL revocation, per-device status/history, and NSS Core 1 offload toggle (off
+  by default).
 
 ## How booting works
 
@@ -244,7 +249,7 @@ The profiles in this repository:
 | Profile | Adds |
 |---|---|
 | `default` | nothing |
-| `extended` | Proxy: `luci-app-passwall` with `xray-core`, V2Ray geodata and `geoview` (its other cores - sing-box, HAProxy, SmartDNS, Shadowsocks, SSR, simple-obfs, v2ray-plugin - left out). Port forwarding for games and apps: `luci-app-upnp` (UPnP IGD and NAT-PMP, off until enabled in *Services → UPnP IGD & PCP*). Terminal in the browser: `luci-app-ttyd` (*Services → Terminal*, root password; it works only when LuCI is opened over plain HTTP on the LAN, e.g. `http://192.168.1.1`, because the page embeds `http://<same host>:7681`). Tunnels and VPN: `strongswan-swanctl` + `luci-app-strongswan-swanctl` + `xfrm` + `luci-proto-xfrm` (IKEv2/IPsec with OpenSSL backend), `luci-app-cloudflared`, `luci-app-ocserv`, `luci-proto-openconnect`, `openconnect`. Dynamic DNS: `luci-app-ddns`, `ddns-scripts-cloudflare`. Client steering between bands and access points: `luci-app-usteer`. Statistics: `luci-app-statistics` with the cpu, interface, iwinfo, load, memory, network and rrdtool plugins. mDNS: `avahi-daemon-service-http`, `dbus-utils`. USB phone tethering: `usbmuxd`, `kmod-usb-net-ipheth`, `kmod-usb-net-rndis`, `kmod-usb-net-cdc-ether`, `kmod-usb-net-cdc-eem`, `kmod-usb-net-cdc-subset`, `kmod-usb3`, `kmod-usb-dwc3-qcom`. TCP BBR: `kmod-tcp-bbr`. Tools: `bind-host`, `curl`, `e2fsprogs`, `htop`, `iperf3`, `jq`, `losetup`, `openssl-util`, `speedtestcpp`, `tcpdump`, `unzip`, `usbutils` |
+| `extended` | Proxy: `luci-app-passwall` with `xray-core`, V2Ray geodata and `geoview` (its other cores - sing-box, HAProxy, SmartDNS, Shadowsocks, SSR, simple-obfs, v2ray-plugin - left out). Port forwarding for games and apps: `luci-app-upnp` (UPnP IGD and NAT-PMP, off until enabled in *Services → UPnP IGD & PCP*). Terminal in the browser: `luci-app-ttyd` (*Services → Terminal*, root password; it works only when LuCI is opened over plain HTTP on the LAN, e.g. `http://192.168.1.1`, because the page embeds `http://<same host>:7681`). Tunnels and VPN: `mx4300-ikev2` + `luci-app-mx4300-ikev2` + `strongswan-swanctl` + `luci-app-strongswan-swanctl` + `xfrm` + `luci-proto-xfrm` (IKEv2/IPsec with OpenSSL backend and on-router PKI), `luci-app-cloudflared`, `luci-app-ocserv`, `luci-proto-openconnect`, `openconnect`. Dynamic DNS: `luci-app-ddns`, `ddns-scripts-cloudflare`. Client steering between bands and access points: `luci-app-usteer`. Statistics: `luci-app-statistics` with the cpu, interface, iwinfo, load, memory, network and rrdtool plugins. mDNS: `avahi-daemon-service-http`, `dbus-utils`. USB phone tethering: `usbmuxd`, `kmod-usb-net-ipheth`, `kmod-usb-net-rndis`, `kmod-usb-net-cdc-ether`, `kmod-usb-net-cdc-eem`, `kmod-usb-net-cdc-subset`, `kmod-usb3`, `kmod-usb-dwc3-qcom`. TCP BBR: `kmod-tcp-bbr`. Tools: `bind-host`, `curl`, `e2fsprogs`, `htop`, `iperf3`, `jq`, `losetup`, `openssl-util`, `speedtestcpp`, `tcpdump`, `unzip`, `usbutils` |
 
 The complete package list of an image is in its release as
 `*-<profile>.manifest`, and on a running router in `apk list --installed`.
@@ -451,7 +456,7 @@ configs/base.packages      packages in every profile (the firmware updater)
 profiles/                  package profiles (*.packages)
 feeds/mx4300/              this repository's packages: mx4300-ota, luci-app-mx4300-ota,
                            mx4300-cpu-oc, luci-app-mx4300-cpu-oc, luci-app-mx4300-nss,
-                           nss-eip-firmware
+                           mx4300-ikev2, luci-app-mx4300-ikev2, nss-eip-firmware
 docs/                      longer documents (cpu-overclock.md, wifi-160mhz.md)
 scripts/build.sh           reproducible build of one or more profiles
 scripts/bump-upstream.sh   move upstream/ forward

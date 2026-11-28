@@ -1,0 +1,1434 @@
+#!/bin/sh
+# IKEv2/IPsec server manager and on-router ECDSA P-256 PKI for OpenWrt/MX4300.
+# Used by /etc/init.d/mx4300-ikev2 and LuCI (luci-app-mx4300-ikev2).
+
+set -u
+
+SWANCTL_DIR="/etc/swanctl"
+PKI_DIR="$SWANCTL_DIR/pki"
+CA_DIR="$PKI_DIR/ca"
+CLIENTS_DIR="$PKI_DIR/clients"
+STATE_DIR="/etc/mx4300-ikev2"
+STATS_DIR="$STATE_DIR/stats"
+HISTORY_FILE="$STATE_DIR/history.tsv"
+LIVE_DIR="/tmp/mx4300-ikev2-live"
+CONF_FILE="$SWANCTL_DIR/conf.d/ikev2.conf"
+LOG_CONF="/etc/strongswan.d/charon-logging.conf"
+UPDOWN_SCRIPT="/usr/libexec/mx4300-ikev2-updown"
+CORE1_DBG="/sys/kernel/debug/39400000.nss"
+MANAGED_MARKER="# Managed by mx4300-ikev2"
+
+die() {
+	printf 'mx4300-ikev2: %s\n' "$*" >&2
+	exit 1
+}
+
+uci_get() {
+	local val
+	val=$(uci -q get "mx4300-ikev2.main.$1" 2>/dev/null || true)
+	if [ -n "$val" ]; then
+		printf '%s' "$val"
+	else
+		printf '%s' "${2:-}"
+	fi
+}
+
+validate_name() {
+	case "$1" in
+		""|-*|.*) die "Invalid profile name" ;;
+		*[!A-Za-z0-9._-]*) die "Profile name may only contain letters, digits, '.', '_' and '-'" ;;
+	esac
+	[ "${#1}" -le 32 ] || die "Profile name too long (max 32 characters)"
+}
+
+json_str() {
+	printf '%s' "$1" | awk '
+		BEGIN { ORS=""; printf "\"" }
+		{
+			if (NR > 1) printf "\\n"
+			gsub(/\\/, "\\\\")
+			gsub(/"/, "\\\"")
+			gsub(/\r/, "")
+			gsub(/\t/, "\\t")
+			printf "%s", $0
+		}
+		END { printf "\"" }
+	'
+}
+
+xml_escape() {
+	printf '%s' "$1" | sed \
+		-e 's/&/\&amp;/g' \
+		-e 's/</\&lt;/g' \
+		-e 's/>/\&gt;/g' \
+		-e 's/"/\&quot;/g' \
+		-e "s/'/\&apos;/g"
+}
+
+gen_uuid() {
+	if [ -r /proc/sys/kernel/random/uuid ]; then
+		tr 'a-z' 'A-Z' < /proc/sys/kernel/random/uuid
+	else
+		openssl rand -hex 16 | awk '{
+			s=toupper($0)
+			printf "%s-%s-%s-%s-%s\n", substr(s,1,8), substr(s,9,4), substr(s,13,4), substr(s,17,4), substr(s,21,12)
+		}'
+	fi
+}
+
+ensure_sysupgrade() {
+	local entry
+	for entry in /etc/swanctl /etc/mx4300-ikev2; do
+		if [ ! -f /etc/sysupgrade.conf ] || ! grep -qxF "$entry" /etc/sysupgrade.conf 2>/dev/null; then
+			printf '%s\n' "$entry" >> /etc/sysupgrade.conf
+		fi
+	done
+}
+
+detect_split_subnets() {
+	local lan_ip lan_mask ula cidr out=""
+	lan_ip=$(uci -q get network.lan.ipaddr 2>/dev/null)
+	lan_mask=$(uci -q get network.lan.netmask 2>/dev/null)
+	if [ -n "$lan_ip" ] && [ -n "$lan_mask" ]; then
+		cidr=$(awk -v ip="$lan_ip" -v mask="$lan_mask" 'BEGIN {
+			split(ip, a, "."); split(mask, m, ".")
+			bits = 0
+			for (i = 1; i <= 4; i++) {
+				av = a[i] + 0; mv = m[i] + 0; nv = 0; p = 128
+				while (p >= 1) {
+					ab = int(av / p) % 2
+					mb = int(mv / p) % 2
+					if (mb) bits++
+					if (ab && mb) nv += p
+					p = int(p / 2)
+				}
+				n[i] = nv
+			}
+			printf "%d.%d.%d.%d/%d", n[1], n[2], n[3], n[4], bits
+		}' 2>/dev/null)
+		[ -n "$cidr" ] && out="$cidr"
+	fi
+	[ -n "$out" ] || out="192.168.1.0/24"
+	ula=$(uci -q get network.globals.ula_prefix 2>/dev/null)
+	if [ -n "$ula" ]; then
+		out="$out, $ula"
+	fi
+	printf '%s' "$out"
+}
+
+write_ca_conf() {
+	local ca_cn="$1"
+	mkdir -p "$CA_DIR/newcerts"
+	chmod 700 "$CA_DIR"
+	[ -f "$CA_DIR/index.txt" ] || : > "$CA_DIR/index.txt"
+	[ -f "$CA_DIR/index.txt.attr" ] || printf 'unique_subject = no\n' > "$CA_DIR/index.txt.attr"
+	[ -f "$CA_DIR/serial" ] || printf '1000\n' > "$CA_DIR/serial"
+	[ -f "$CA_DIR/crlnumber" ] || printf '1000\n' > "$CA_DIR/crlnumber"
+	cat > "$CA_DIR/openssl-ca.cnf" <<EOF
+[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+dir               = $CA_DIR
+certs             = \$dir
+crl_dir           = $SWANCTL_DIR/x509crl
+new_certs_dir     = \$dir/newcerts
+database          = \$dir/index.txt
+serial            = \$dir/serial
+crlnumber         = \$dir/crlnumber
+private_key       = \$dir/ca-key.pem
+certificate       = \$dir/ca-cert.pem
+default_md        = sha256
+default_days      = 3650
+default_crl_days  = 3650
+preserve          = no
+policy            = policy_loose
+unique_subject    = no
+
+[ policy_loose ]
+commonName        = supplied
+
+[ req ]
+distinguished_name = req_dn
+x509_extensions    = v3_ca
+prompt             = no
+
+[ req_dn ]
+CN = $ca_cn
+
+[ v3_ca ]
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always,issuer
+basicConstraints       = critical, CA:true, pathlen:0
+keyUsage               = critical, keyCertSign, cRLSign
+EOF
+}
+
+is_ip_literal() {
+	case "$1" in
+		*:*) return 0 ;;
+		*[!0-9.]*) return 1 ;;
+		*.*.*.*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+generate_server_cert() {
+	local hostname="$1"
+	local days="${2:-3650}"
+	local san_entry ext_file csr_file
+
+	[ -n "$hostname" ] || die "Server hostname is not set"
+	[ -f "$CA_DIR/ca-key.pem" ] && [ -f "$CA_DIR/ca-cert.pem" ] || die "CA is not initialized"
+
+	write_ca_conf "$(uci_get ca_cn 'Home VPN CA')"
+	mkdir -p "$SWANCTL_DIR/x509" "$SWANCTL_DIR/private" "$SWANCTL_DIR/x509ca" "$SWANCTL_DIR/x509crl"
+	chmod 700 "$SWANCTL_DIR/private"
+
+	if is_ip_literal "$hostname"; then
+		san_entry="IP:$hostname"
+	else
+		san_entry="DNS:$hostname"
+	fi
+
+	ext_file="/tmp/mx4300-ikev2-srv-ext.$$"
+	csr_file="/tmp/mx4300-ikev2-srv-csr.$$"
+	trap 'rm -f "$ext_file" "$csr_file"' EXIT
+
+	cat > "$ext_file" <<EOF
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth, 1.3.6.1.5.5.8.2.2
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+subjectAltName = $san_entry
+EOF
+
+	openssl ecparam -name prime256v1 -genkey -noout -out "$SWANCTL_DIR/private/server-key.pem.tmp" 2>/dev/null \
+		|| die "Failed to generate server private key"
+	chmod 600 "$SWANCTL_DIR/private/server-key.pem.tmp"
+
+	openssl req -new -key "$SWANCTL_DIR/private/server-key.pem.tmp" \
+		-subj "/CN=$hostname" -out "$csr_file" 2>/dev/null \
+		|| die "Failed to generate server CSR"
+
+	openssl ca -batch -config "$CA_DIR/openssl-ca.cnf" \
+		-days "$days" -in "$csr_file" -out "$SWANCTL_DIR/x509/server-cert.pem.tmp" \
+		-extfile "$ext_file" -notext >/dev/null 2>&1 \
+		|| die "Failed to sign server certificate"
+
+	mv "$SWANCTL_DIR/private/server-key.pem.tmp" "$SWANCTL_DIR/private/server-key.pem"
+	mv "$SWANCTL_DIR/x509/server-cert.pem.tmp" "$SWANCTL_DIR/x509/server-cert.pem"
+	chmod 600 "$SWANCTL_DIR/private/server-key.pem"
+	chmod 644 "$SWANCTL_DIR/x509/server-cert.pem"
+
+	rm -f "$ext_file" "$csr_file"
+	trap - EXIT
+}
+
+refresh_crl() {
+	[ -f "$CA_DIR/ca-key.pem" ] && [ -f "$CA_DIR/ca-cert.pem" ] || return 0
+	write_ca_conf "$(uci_get ca_cn 'Home VPN CA')"
+	mkdir -p "$SWANCTL_DIR/x509crl"
+	openssl ca -config "$CA_DIR/openssl-ca.cnf" -gencrl -out "$SWANCTL_DIR/x509crl/home-ca.crl.tmp" >/dev/null 2>&1 \
+		|| die "Failed to generate CRL"
+	mv "$SWANCTL_DIR/x509crl/home-ca.crl.tmp" "$SWANCTL_DIR/x509crl/home-ca.crl"
+	chmod 644 "$SWANCTL_DIR/x509crl/home-ca.crl"
+}
+
+cmd_init_pki() {
+	local hostname="${1:-$(uci_get hostname)}"
+	local ca_cn="${2:-$(uci_get ca_cn 'Home VPN CA')}"
+	local days
+
+	[ -n "$ca_cn" ] || ca_cn="Home VPN CA"
+	days=$(uci_get cert_days 3650)
+
+	mkdir -p "$CA_DIR" "$CLIENTS_DIR" "$STATE_DIR" "$STATS_DIR" \
+		"$SWANCTL_DIR/x509" "$SWANCTL_DIR/x509ca" "$SWANCTL_DIR/x509crl" "$SWANCTL_DIR/private" "$SWANCTL_DIR/conf.d"
+	chmod 700 "$CA_DIR" "$SWANCTL_DIR/private"
+
+	if [ -n "$hostname" ]; then
+		uci -q set mx4300-ikev2.main.hostname="$hostname"
+	fi
+	uci -q set mx4300-ikev2.main.ca_cn="$ca_cn"
+	uci -q commit mx4300-ikev2
+
+	write_ca_conf "$ca_cn"
+
+	if [ ! -f "$CA_DIR/ca-key.pem" ] || [ ! -f "$CA_DIR/ca-cert.pem" ]; then
+		openssl ecparam -name prime256v1 -genkey -noout -out "$CA_DIR/ca-key.pem" 2>/dev/null \
+			|| die "Failed to generate CA private key"
+		chmod 600 "$CA_DIR/ca-key.pem"
+		openssl req -new -x509 -days 5475 -sha256 \
+			-config "$CA_DIR/openssl-ca.cnf" -extensions v3_ca \
+			-key "$CA_DIR/ca-key.pem" -out "$CA_DIR/ca-cert.pem" 2>/dev/null \
+			|| die "Failed to generate CA certificate"
+		chmod 644 "$CA_DIR/ca-cert.pem"
+	fi
+
+	cp "$CA_DIR/ca-cert.pem" "$SWANCTL_DIR/x509ca/home-ca.pem"
+	chmod 644 "$SWANCTL_DIR/x509ca/home-ca.pem"
+	refresh_crl
+
+	if [ -n "$hostname" ] && [ ! -f "$SWANCTL_DIR/x509/server-cert.pem" ]; then
+		generate_server_cert "$hostname" "$days"
+	fi
+
+	ensure_sysupgrade
+	printf '{"ok":true}\n'
+}
+
+cmd_reissue_server() {
+	local hostname="${1:-$(uci_get hostname)}"
+	local days
+	days=$(uci_get cert_days 3650)
+	[ -n "$hostname" ] || die "Set a server hostname first"
+	generate_server_cert "$hostname" "$days"
+	if pidof charon >/dev/null 2>&1; then
+		swanctl --load-creds >/dev/null 2>&1 || true
+	fi
+	printf '{"ok":true}\n'
+}
+
+cmd_issue() {
+	local name="${1:-}"
+	local note="${2:-}"
+	local cdir ext_file csr_file pass serial days
+
+	validate_name "$name"
+	[ -f "$CA_DIR/ca-key.pem" ] && [ -f "$CA_DIR/ca-cert.pem" ] || die "Initialize the CA before issuing profiles"
+
+	cdir="$CLIENTS_DIR/$name"
+	if [ -d "$cdir" ]; then
+		local cur_st=""
+		[ -f "$cdir/meta" ] && cur_st=$(awk -F= '$1=="status"{print $2}' "$cdir/meta")
+		[ "$cur_st" != "active" ] || die "Profile '$name' already exists"
+		rm -rf "$cdir"
+	fi
+
+	days=$(uci_get cert_days 3650)
+	write_ca_conf "$(uci_get ca_cn 'Home VPN CA')"
+
+	mkdir -p "$cdir"
+	chmod 700 "$cdir"
+
+	ext_file="/tmp/mx4300-ikev2-cli-ext.$$"
+	csr_file="/tmp/mx4300-ikev2-cli-csr.$$"
+	trap 'rm -f "$ext_file" "$csr_file"' EXIT
+
+	cat > "$ext_file" <<EOF
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = clientAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+subjectAltName = email:${name}@vpn.home,email:${name}@full.vpn.home,DNS:${name}.vpn.home
+EOF
+
+	openssl ecparam -name prime256v1 -genkey -noout -out "$cdir/key.pem" 2>/dev/null \
+		|| { rm -rf "$cdir"; die "Failed to generate client key"; }
+	chmod 600 "$cdir/key.pem"
+
+	openssl req -new -key "$cdir/key.pem" -subj "/CN=$name" -out "$csr_file" 2>/dev/null \
+		|| { rm -rf "$cdir"; die "Failed to generate client CSR"; }
+
+	openssl ca -batch -config "$CA_DIR/openssl-ca.cnf" \
+		-days "$days" -in "$csr_file" -out "$cdir/cert.pem" \
+		-extfile "$ext_file" -notext >/dev/null 2>&1 \
+		|| { rm -rf "$cdir"; die "Failed to sign client certificate"; }
+	chmod 644 "$cdir/cert.pem"
+
+	pass=$(openssl rand -base64 30 2>/dev/null | tr -dc 'A-Za-z0-9' | cut -c 1-20)
+	[ "${#pass}" -ge 12 ] || { rm -rf "$cdir"; die "Failed to generate PKCS#12 passphrase"; }
+	printf '%s\n' "$pass" > "$cdir/p12.pass"
+	chmod 600 "$cdir/p12.pass"
+
+	openssl pkcs12 -export \
+		-inkey "$cdir/key.pem" \
+		-in "$cdir/cert.pem" \
+		-certfile "$CA_DIR/ca-cert.pem" \
+		-name "$name" \
+		-certpbe AES-256-CBC -keypbe AES-256-CBC -macalg SHA256 \
+		-passout "file:$cdir/p12.pass" \
+		-out "$cdir/client.p12" 2>/dev/null \
+		|| { rm -rf "$cdir"; die "Failed to create PKCS#12 bundle"; }
+	chmod 600 "$cdir/client.p12"
+
+	serial=$(openssl x509 -in "$cdir/cert.pem" -noout -serial 2>/dev/null | sed 's/^serial=//')
+	note=$(printf '%s' "$note" | tr '\r\n\t' '   ' | cut -c 1-80)
+
+	cat > "$cdir/meta" <<EOF
+created=$(date +%s)
+serial=$serial
+status=active
+revoked_at=0
+note=$note
+EOF
+
+	rm -f "$ext_file" "$csr_file"
+	trap - EXIT
+	ensure_sysupgrade
+	printf '{"ok":true,"name":%s}\n' "$(json_str "$name")"
+}
+
+terminate_profile_sas() {
+	local target="$1"
+	local ids id
+	command -v swanctl >/dev/null 2>&1 || return 0
+	pidof charon >/dev/null 2>&1 || return 0
+
+	ids=$(swanctl --list-sas 2>/dev/null | awk -v p="$target" -v sq="'" '
+		/^[^ ]/ {
+			cur=""
+			if (match($0, /#[0-9]+/)) cur = substr($0, RSTART+1, RLENGTH-1)
+		}
+		/^  remote / && cur != "" {
+			s = index($0, sq)
+			if (s > 0) {
+				rest = substr($0, s + 1)
+				e = index(rest, sq)
+				if (e > 0) {
+					rid = substr(rest, 1, e - 1)
+					sub(/@.*$/, "", rid)
+					if (rid == p) print cur
+				}
+			}
+		}
+	')
+	for id in $ids; do
+		swanctl --terminate --ike-id "$id" >/dev/null 2>&1 || true
+	done
+}
+
+cmd_disconnect() {
+	local target="${1:-}"
+	[ -n "$target" ] || die "Specify a profile name"
+	validate_name "$target"
+	terminate_profile_sas "$target"
+	printf '{"ok":true}\n'
+}
+
+cmd_revoke() {
+	local name="${1:-}"
+	local cdir
+	validate_name "$name"
+	cdir="$CLIENTS_DIR/$name"
+	[ -d "$cdir" ] || die "Profile '$name' not found"
+
+	if [ -f "$cdir/cert.pem" ] && [ -f "$CA_DIR/ca-key.pem" ]; then
+		write_ca_conf "$(uci_get ca_cn 'Home VPN CA')"
+		openssl ca -config "$CA_DIR/openssl-ca.cnf" -revoke "$cdir/cert.pem" >/dev/null 2>&1 || true
+		refresh_crl
+	fi
+
+	if [ -f "$cdir/meta" ]; then
+		local created serial note
+		created=$(awk -F= '$1=="created"{print $2}' "$cdir/meta")
+		serial=$(awk -F= '$1=="serial"{print $2}' "$cdir/meta")
+		note=$(awk -F= '$1=="note"{sub(/^note=/,""); print}' "$cdir/meta")
+		cat > "$cdir/meta" <<EOF
+created=${created:-0}
+serial=$serial
+status=revoked
+revoked_at=$(date +%s)
+note=$note
+EOF
+	fi
+
+	if pidof charon >/dev/null 2>&1; then
+		swanctl --load-creds >/dev/null 2>&1 || true
+		terminate_profile_sas "$name"
+	fi
+	printf '{"ok":true}\n'
+}
+
+cmd_delete() {
+	local name="${1:-}"
+	local cdir st=""
+	validate_name "$name"
+	cdir="$CLIENTS_DIR/$name"
+	[ -d "$cdir" ] || die "Profile '$name' not found"
+
+	[ -f "$cdir/meta" ] && st=$(awk -F= '$1=="status"{print $2}' "$cdir/meta")
+	if [ "$st" != "revoked" ]; then
+		cmd_revoke "$name" >/dev/null
+	fi
+	rm -rf "$cdir"
+	rm -f "$STATS_DIR/$name.stat"
+	printf '{"ok":true}\n'
+}
+
+cmd_export() {
+	local target="${1:-}"
+	local kind="${2:-}"
+
+	if [ "$target" = "ca" ]; then
+		if [ -f "$SWANCTL_DIR/x509ca/home-ca.pem" ]; then
+			cat "$SWANCTL_DIR/x509ca/home-ca.pem"
+		elif [ -f "$CA_DIR/ca-cert.pem" ]; then
+			cat "$CA_DIR/ca-cert.pem"
+		else
+			die "CA certificate not found"
+		fi
+		return 0
+	fi
+
+	validate_name "$target"
+	local cdir="$CLIENTS_DIR/$target"
+	[ -d "$cdir" ] || die "Profile '$target' not found"
+
+	case "$kind" in
+		p12)
+			[ -f "$cdir/client.p12" ] || die "PKCS#12 bundle not found"
+			openssl base64 -A -in "$cdir/client.p12"
+			printf '\n'
+			;;
+		pass)
+			[ -f "$cdir/p12.pass" ] || die "Passphrase not found"
+			cat "$cdir/p12.pass"
+			;;
+		split|full)
+			local hostname home_ssid ca_cn ca_file
+			hostname=$(uci_get hostname)
+			[ -n "$hostname" ] || die "Configure the server hostname before exporting a profile"
+			home_ssid=$(uci_get home_ssid)
+			ca_cn=$(uci_get ca_cn 'Home VPN CA')
+			ca_file="$CA_DIR/ca-cert.pem"
+			[ -f "$ca_file" ] || ca_file="$SWANCTL_DIR/x509ca/home-ca.pem"
+			[ -f "$ca_file" ] || die "CA certificate not found"
+			[ -f "$cdir/client.p12" ] && [ -f "$cdir/p12.pass" ] || die "Client PKCS#12 bundle missing"
+
+			local ca_b64 p12_b64 pass
+			ca_b64=$(openssl base64 -in "$ca_file" | sed 's/^/            /')
+			p12_b64=$(openssl base64 -in "$cdir/client.p12" | sed 's/^/            /')
+			pass=$(cat "$cdir/p12.pass")
+
+			local uuid_top uuid_ca uuid_p12 uuid_vpn
+			uuid_top=$(gen_uuid)
+			uuid_ca=$(gen_uuid)
+			uuid_p12=$(gen_uuid)
+			uuid_vpn=$(gen_uuid)
+
+			local x_host x_name x_ca x_pass x_ssid disp_name local_id id_suffix
+			x_host=$(xml_escape "$hostname")
+			x_name=$(xml_escape "$target")
+			x_ca=$(xml_escape "$ca_cn")
+			x_pass=$(xml_escape "$pass")
+			x_ssid=$(xml_escape "$home_ssid")
+
+			if [ "$kind" = "split" ]; then
+				disp_name="Home VPN (Split)"
+				local_id="${x_name}@vpn.home"
+				id_suffix="split"
+			else
+				disp_name="Home VPN (Full)"
+				local_id="${x_name}@full.vpn.home"
+				id_suffix="full"
+			fi
+
+			cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadCertificateFileName</key>
+            <string>home-ca.pem</string>
+            <key>PayloadContent</key>
+            <data>
+$ca_b64
+            </data>
+            <key>PayloadDescription</key>
+            <string>Root CA for Home IKEv2 VPN</string>
+            <key>PayloadDisplayName</key>
+            <string>$x_ca</string>
+            <key>PayloadIdentifier</key>
+            <string>com.home.vpn.ca.$x_name.$id_suffix</string>
+            <key>PayloadType</key>
+            <string>com.apple.security.root</string>
+            <key>PayloadUUID</key>
+            <string>$uuid_ca</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+        </dict>
+        <dict>
+            <key>Password</key>
+            <string>$x_pass</string>
+            <key>PayloadCertificateFileName</key>
+            <string>${x_name}.p12</string>
+            <key>PayloadContent</key>
+            <data>
+$p12_b64
+            </data>
+            <key>PayloadDescription</key>
+            <string>Client identity certificate for $x_name</string>
+            <key>PayloadDisplayName</key>
+            <string>$x_name VPN Certificate</string>
+            <key>PayloadIdentifier</key>
+            <string>com.home.vpn.cert.$x_name.$id_suffix</string>
+            <key>PayloadType</key>
+            <string>com.apple.security.pkcs12</string>
+            <key>PayloadUUID</key>
+            <string>$uuid_p12</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+        </dict>
+        <dict>
+            <key>IKEv2</key>
+            <dict>
+                <key>AuthenticationMethod</key>
+                <string>Certificate</string>
+                <key>CertificateType</key>
+                <string>ECDSA256</string>
+                <key>ChildSecurityAssociationParameters</key>
+                <dict>
+                    <key>DiffieHellmanGroup</key>
+                    <integer>19</integer>
+                    <key>EncryptionAlgorithm</key>
+                    <string>AES-128-GCM</string>
+                    <key>IntegrityAlgorithm</key>
+                    <string>SHA2-256</string>
+                    <key>LifeTimeInMinutes</key>
+                    <integer>480</integer>
+                </dict>
+                <key>DeadPeerDetectionRate</key>
+                <string>Medium</string>
+                <key>DisableMOBIKE</key>
+                <integer>0</integer>
+                <key>DisableRedirect</key>
+                <integer>1</integer>
+                <key>EnableCertificateRevocationCheck</key>
+                <integer>0</integer>
+                <key>EnablePFS</key>
+                <integer>1</integer>
+                <key>ExtendedAuthEnabled</key>
+                <integer>0</integer>
+                <key>IKESecurityAssociationParameters</key>
+                <dict>
+                    <key>DiffieHellmanGroup</key>
+                    <integer>19</integer>
+                    <key>EncryptionAlgorithm</key>
+                    <string>AES-256-GCM</string>
+                    <key>IntegrityAlgorithm</key>
+                    <string>SHA2-256</string>
+                    <key>LifeTimeInMinutes</key>
+                    <integer>1440</integer>
+                </dict>
+                <key>LocalIdentifier</key>
+                <string>$local_id</string>
+                <key>PayloadCertificateUUID</key>
+                <string>$uuid_p12</string>
+                <key>RemoteAddress</key>
+                <string>$x_host</string>
+                <key>RemoteIdentifier</key>
+                <string>$x_host</string>
+EOF
+			if [ "$kind" = "split" ]; then
+				cat <<EOF
+                <key>OnDemandEnabled</key>
+                <integer>1</integer>
+                <key>OnDemandRules</key>
+                <array>
+EOF
+				if [ -n "$x_ssid" ]; then
+					cat <<EOF
+                    <dict>
+                        <key>Action</key>
+                        <string>Disconnect</string>
+                        <key>InterfaceTypeMatch</key>
+                        <string>WiFi</string>
+                        <key>SSIDMatch</key>
+                        <array>
+                            <string>$x_ssid</string>
+                        </array>
+                    </dict>
+EOF
+				fi
+				cat <<EOF
+                    <dict>
+                        <key>Action</key>
+                        <string>Connect</string>
+                    </dict>
+                </array>
+EOF
+			else
+				cat <<EOF
+                <key>OnDemandEnabled</key>
+                <integer>0</integer>
+EOF
+			fi
+			cat <<EOF
+            </dict>
+            <key>IPv4</key>
+            <dict>
+                <key>OverridePrimary</key>
+                <integer>0</integer>
+            </dict>
+            <key>PayloadDescription</key>
+            <string>$disp_name</string>
+            <key>PayloadDisplayName</key>
+            <string>$disp_name</string>
+            <key>PayloadIdentifier</key>
+            <string>com.home.vpn.ikev2.$x_name.$id_suffix</string>
+            <key>PayloadType</key>
+            <string>com.apple.vpn.managed</string>
+            <key>PayloadUUID</key>
+            <string>$uuid_vpn</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>UserDefinedName</key>
+            <string>$disp_name</string>
+            <key>VPNType</key>
+            <string>IKEv2</string>
+        </dict>
+    </array>
+    <key>PayloadDisplayName</key>
+    <string>$disp_name ($x_name)</string>
+    <key>PayloadIdentifier</key>
+    <string>com.home.vpn.profile.$x_name.$id_suffix</string>
+    <key>PayloadRemovalDisallowed</key>
+    <false/>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadUUID</key>
+    <string>$uuid_top</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+</dict>
+</plist>
+EOF
+			;;
+		*)
+			die "Unknown export format: $kind"
+			;;
+	esac
+}
+
+apply_hw_offload() {
+	local want="$1"
+	local cur
+	[ -w "$CORE1_DBG/boot" ] || return 0
+	cur=$(cat "$CORE1_DBG/boot" 2>/dev/null || echo 0)
+	if [ "$cur" != "$want" ]; then
+		printf '%s\n' "$want" > "$CORE1_DBG/boot" 2>/dev/null || die "Failed to set NSS Core 1 state to $want"
+	fi
+	if uci -q get nss-wifi.general >/dev/null 2>&1; then
+		if [ "$(uci -q get nss-wifi.general.core1 2>/dev/null)" != "$want" ]; then
+			uci set nss-wifi.general.core1="$want"
+			uci commit nss-wifi
+		fi
+	fi
+}
+
+cmd_hw_offload() {
+	local val="${1:-}"
+	case "$val" in
+		0|1) ;;
+		*) die "Usage: mx4300-ikev2 hw-offload <0|1>" ;;
+	esac
+	[ -e "$CORE1_DBG/boot" ] || die "NSS Core 1 hardware offload is not available on this firmware"
+	uci set mx4300-ikev2.main.hw_offload="$val"
+	uci commit mx4300-ikev2
+	apply_hw_offload "$val"
+	printf '{"ok":true,"hw_active":%s}\n' "$([ "$val" = "1" ] && echo true || echo false)"
+}
+
+cmd_clear_history() {
+	mkdir -p "$STATE_DIR"
+	: > "$HISTORY_FILE"
+	printf '{"ok":true}\n'
+}
+
+uci_set_if_changed() {
+	local key="$1"
+	local val="$2"
+	local cur
+	cur=$(uci -q get "$key" 2>/dev/null || true)
+	if [ "$cur" != "$val" ]; then
+		uci set "$key=$val"
+		return 0
+	fi
+	return 1
+}
+
+cmd_apply() {
+	local enabled hostname pool_v4 pool_v6 vpn_ip4 vpn_ip6 dns_v4 dns_v6
+	local split_subnets mtu allow_lan allow_wan allow_iot client_to_client
+	local ike_props esp_props rekey_ike rekey_child dpd_delay if_id hw_offload log_level
+
+	enabled=$(uci_get enabled 0)
+	hw_offload=$(uci_get hw_offload 0)
+
+	if [ "$enabled" != "1" ]; then
+		if [ -f "$CONF_FILE" ] && head -n 1 "$CONF_FILE" 2>/dev/null | grep -qF "$MANAGED_MARKER"; then
+			rm -f "$CONF_FILE"
+			if pidof charon >/dev/null 2>&1; then
+				swanctl --load-conns >/dev/null 2>&1 || true
+			fi
+		fi
+		[ -e "$CORE1_DBG/boot" ] && apply_hw_offload "$hw_offload" 2>/dev/null || true
+		return 0
+	fi
+
+	hostname=$(uci_get hostname)
+	[ -n "$hostname" ] || die "Server hostname must be configured before enabling IKEv2"
+
+	pool_v4=$(uci_get pool_v4 '10.10.2.10-10.10.2.250')
+	pool_v6=$(uci_get pool_v6 '')
+	vpn_ip4=$(uci_get vpn_ip4 '10.10.2.1')
+	vpn_ip6=$(uci_get vpn_ip6 '')
+	dns_v4=$(uci_get dns_v4 "$vpn_ip4")
+	dns_v6=$(uci_get dns_v6 '')
+	split_subnets=$(uci_get split_subnets '')
+	[ -n "$split_subnets" ] || split_subnets=$(detect_split_subnets)
+	mtu=$(uci_get mtu '1360')
+	allow_lan=$(uci_get allow_lan '1')
+	allow_wan=$(uci_get allow_wan '1')
+	allow_iot=$(uci_get allow_iot '0')
+	client_to_client=$(uci_get client_to_client '1')
+	ike_props=$(uci_get ike_proposals 'aes256gcm16-prfsha256-ecp256,aes128gcm16-prfsha256-ecp256,aes256-sha256-ecp256')
+	esp_props=$(uci_get esp_proposals 'aes128gcm16-ecp256,aes256gcm16-ecp256,aes128gcm16,aes256gcm16')
+	rekey_ike=$(uci_get rekey_ike '24h')
+	rekey_child=$(uci_get rekey_child '8h')
+	dpd_delay=$(uci_get dpd_delay '30s')
+	if_id=$(uci_get if_id '1')
+	log_level=$(uci_get log_level '1')
+
+	ensure_sysupgrade
+	mkdir -p "$SWANCTL_DIR/conf.d" "$STATE_DIR" "$STATS_DIR" "$LIVE_DIR"
+
+	# Auto-issue or update server cert if CA is present and server cert doesn't match hostname.
+	if [ -f "$CA_DIR/ca-key.pem" ] && [ -f "$CA_DIR/ca-cert.pem" ]; then
+		local need_srv=0
+		if [ ! -f "$SWANCTL_DIR/x509/server-cert.pem" ] || [ ! -f "$SWANCTL_DIR/private/server-key.pem" ]; then
+			need_srv=1
+		else
+			local cur_san
+			cur_san=$(openssl x509 -in "$SWANCTL_DIR/x509/server-cert.pem" -noout -ext subjectAltName 2>/dev/null || true)
+			case "$cur_san" in
+				*"DNS:$hostname"*|*"IP Address:$hostname"*) ;;
+				*) need_srv=1 ;;
+			esac
+		fi
+		[ "$need_srv" -eq 1 ] && generate_server_cert "$hostname" "$(uci_get cert_days 3650)"
+	fi
+
+	# 1. Network interfaces (xfrm0 + vpn)
+	local net_changed=0
+	uci_set_if_changed network.xfrm0 interface && net_changed=1
+	uci_set_if_changed network.xfrm0.proto xfrm && net_changed=1
+	uci_set_if_changed network.xfrm0.ifid "$if_id" && net_changed=1
+	uci_set_if_changed network.xfrm0.mtu "$mtu" && net_changed=1
+	uci_set_if_changed network.xfrm0.tunlink wan && net_changed=1
+
+	uci_set_if_changed network.vpn interface && net_changed=1
+	uci_set_if_changed network.vpn.proto static && net_changed=1
+	uci_set_if_changed network.vpn.device xfrm0 && net_changed=1
+	uci_set_if_changed network.vpn.ipaddr "$vpn_ip4" && net_changed=1
+	uci_set_if_changed network.vpn.netmask 255.255.255.0 && net_changed=1
+	if [ -n "$vpn_ip6" ]; then
+		uci_set_if_changed network.vpn.ip6addr "$vpn_ip6" && net_changed=1
+	elif [ -n "$(uci -q get network.vpn.ip6addr 2>/dev/null)" ]; then
+		uci delete network.vpn.ip6addr
+		net_changed=1
+	fi
+	if [ "$net_changed" -eq 1 ]; then
+		uci commit network
+	fi
+
+	# 2. Firewall zone + rules + forwardings
+	local fw_changed=0 fwd_policy
+	[ "$client_to_client" = "1" ] && fwd_policy="ACCEPT" || fwd_policy="REJECT"
+
+	uci_set_if_changed firewall.vpn zone && fw_changed=1
+	uci_set_if_changed firewall.vpn.name vpn && fw_changed=1
+	uci_set_if_changed firewall.vpn.input ACCEPT && fw_changed=1
+	uci_set_if_changed firewall.vpn.output ACCEPT && fw_changed=1
+	uci_set_if_changed firewall.vpn.forward "$fwd_policy" && fw_changed=1
+	if [ "$(uci -q get firewall.vpn.network 2>/dev/null)" != "vpn" ]; then
+		uci -q delete firewall.vpn.network
+		uci add_list firewall.vpn.network='vpn'
+		fw_changed=1
+	fi
+
+	uci_set_if_changed firewall.vpn_ike rule && fw_changed=1
+	uci_set_if_changed firewall.vpn_ike.name 'Allow-IKEv2' && fw_changed=1
+	uci_set_if_changed firewall.vpn_ike.src wan && fw_changed=1
+	uci_set_if_changed firewall.vpn_ike.proto udp && fw_changed=1
+	uci_set_if_changed firewall.vpn_ike.dest_port '500 4500' && fw_changed=1
+	uci_set_if_changed firewall.vpn_ike.target ACCEPT && fw_changed=1
+
+	uci_set_if_changed firewall.vpn_esp rule && fw_changed=1
+	uci_set_if_changed firewall.vpn_esp.name 'Allow-IPsec-ESP' && fw_changed=1
+	uci_set_if_changed firewall.vpn_esp.src wan && fw_changed=1
+	uci_set_if_changed firewall.vpn_esp.proto esp && fw_changed=1
+	uci_set_if_changed firewall.vpn_esp.target ACCEPT && fw_changed=1
+
+	if [ "$allow_lan" = "1" ]; then
+		uci_set_if_changed firewall.vpn_lan forwarding && fw_changed=1
+		uci_set_if_changed firewall.vpn_lan.src vpn && fw_changed=1
+		uci_set_if_changed firewall.vpn_lan.dest lan && fw_changed=1
+		uci_set_if_changed firewall.lan_vpn forwarding && fw_changed=1
+		uci_set_if_changed firewall.lan_vpn.src lan && fw_changed=1
+		uci_set_if_changed firewall.lan_vpn.dest vpn && fw_changed=1
+	else
+		uci -q delete firewall.vpn_lan && fw_changed=1 || true
+		uci -q delete firewall.lan_vpn && fw_changed=1 || true
+	fi
+
+	if [ "$allow_wan" = "1" ]; then
+		uci_set_if_changed firewall.vpn_wan forwarding && fw_changed=1
+		uci_set_if_changed firewall.vpn_wan.src vpn && fw_changed=1
+		uci_set_if_changed firewall.vpn_wan.dest wan && fw_changed=1
+	else
+		uci -q delete firewall.vpn_wan && fw_changed=1 || true
+	fi
+
+	if [ "$allow_iot" = "1" ] && uci show firewall 2>/dev/null | grep -q "\.name='iot'"; then
+		uci_set_if_changed firewall.vpn_iot forwarding && fw_changed=1
+		uci_set_if_changed firewall.vpn_iot.src vpn && fw_changed=1
+		uci_set_if_changed firewall.vpn_iot.dest iot && fw_changed=1
+	else
+		uci -q delete firewall.vpn_iot && fw_changed=1 || true
+	fi
+
+	if [ "$fw_changed" -eq 1 ]; then
+		uci commit firewall
+	fi
+
+	# 3. dnsmasq interface binding (critical when interface list is restricted, e.g. Passwall)
+	local dhcp_changed=0 cur_ifaces
+	cur_ifaces=$(uci -q get dhcp.@dnsmasq[0].interface 2>/dev/null || true)
+	if [ -n "$cur_ifaces" ]; then
+		case " $cur_ifaces " in
+			*" vpn "*) ;;
+			*)
+				uci add_list dhcp.@dnsmasq[0].interface='vpn'
+				uci commit dhcp
+				dhcp_changed=1
+				;;
+		esac
+	fi
+
+	# 4. swanctl configuration
+	local pools_list="vpn-v4"
+	local full_ts="0.0.0.0/0"
+	if [ -n "$pool_v6" ]; then
+		pools_list="vpn-v4, vpn-v6"
+		full_ts="0.0.0.0/0, ::/0"
+	fi
+
+	cat > "$CONF_FILE" <<EOF
+$MANAGED_MARKER - edit via LuCI (VPN -> IKEv2 Manager) or /etc/config/mx4300-ikev2
+
+connections {
+    home-split {
+        version = 2
+        proposals = $ike_props
+        encap = yes
+        mobike = yes
+        dpd_delay = $dpd_delay
+        rekey_time = $rekey_ike
+        unique = replace
+        if_id_in = $if_id
+        if_id_out = $if_id
+        pools = $pools_list
+
+        local {
+            auth = pubkey
+            certs = server-cert.pem
+            id = $hostname
+        }
+        remote {
+            auth = pubkey
+            id = *@vpn.home
+            cacerts = home-ca.pem
+            revocation = relaxed
+        }
+        children {
+            home-split {
+                local_ts = $split_subnets
+                esp_proposals = $esp_props
+                rekey_time = $rekey_child
+                dpd_action = clear
+                updown = $UPDOWN_SCRIPT
+            }
+        }
+    }
+
+    home-full {
+        version = 2
+        proposals = $ike_props
+        encap = yes
+        mobike = yes
+        dpd_delay = $dpd_delay
+        rekey_time = $rekey_ike
+        unique = replace
+        if_id_in = $if_id
+        if_id_out = $if_id
+        pools = $pools_list
+
+        local {
+            auth = pubkey
+            certs = server-cert.pem
+            id = $hostname
+        }
+        remote {
+            auth = pubkey
+            id = *@full.vpn.home
+            cacerts = home-ca.pem
+            revocation = relaxed
+        }
+        children {
+            home-full {
+                local_ts = $full_ts
+                esp_proposals = $esp_props
+                rekey_time = $rekey_child
+                dpd_action = clear
+                updown = $UPDOWN_SCRIPT
+            }
+        }
+    }
+}
+
+pools {
+    vpn-v4 {
+        addrs = $pool_v4
+        dns = $dns_v4
+    }
+EOF
+	if [ -n "$pool_v6" ]; then
+		cat >> "$CONF_FILE" <<EOF
+    vpn-v6 {
+        addrs = $pool_v6
+${dns_v6:+        dns = $dns_v6}
+    }
+EOF
+	fi
+	cat >> "$CONF_FILE" <<EOF
+}
+EOF
+
+	# 5. Logging configuration
+	mkdir -p /etc/strongswan.d
+	cat > "$LOG_CONF" <<EOF
+$MANAGED_MARKER
+charon {
+    syslog {
+        daemon {
+            default = $log_level
+            ike = $log_level
+            cfg = $log_level
+            net = $log_level
+            enc = 0
+            asn = 0
+        }
+    }
+}
+EOF
+
+	# 6. Core 1 hardware offload
+	[ -e "$CORE1_DBG/boot" ] && apply_hw_offload "$hw_offload" 2>/dev/null || true
+
+	# 7. Reload affected services cleanly
+	if [ "$net_changed" -eq 1 ]; then
+		/etc/init.d/network reload >/dev/null 2>&1 || true
+		sleep 1
+	fi
+	if [ "$fw_changed" -eq 1 ]; then
+		/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	fi
+	if [ "$dhcp_changed" -eq 1 ]; then
+		/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+		[ -x /etc/init.d/passwall ] && /etc/init.d/passwall restart >/dev/null 2>&1 || true
+	fi
+
+	if [ -x /etc/init.d/swanctl ]; then
+		/etc/init.d/swanctl enable >/dev/null 2>&1 || true
+		if pidof charon >/dev/null 2>&1; then
+			swanctl --load-all >/dev/null 2>&1 || /etc/init.d/swanctl restart >/dev/null 2>&1 || true
+		else
+			/etc/init.d/swanctl start >/dev/null 2>&1 || true
+		fi
+	fi
+}
+
+parse_sas_tsv() {
+	command -v swanctl >/dev/null 2>&1 || return 0
+	pidof charon >/dev/null 2>&1 || return 0
+	swanctl --list-sas 2>/dev/null | awk -v sq="'" '
+		function flush() {
+			if (ike_id == "") return
+			prof = rid
+			sub(/@.*$/, "", prof)
+			if (prof == "") prof = "unknown"
+			mode = (index(conn, "full") > 0 || index(rid, "@full.") > 0) ? "full" : "split"
+			if (vips == "" && child_vips != "") vips = child_vips
+			printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\n", \
+				ike_id, conn, mode, prof, rid, rip, vips, est, ike_c, esp_c, spi_in, spi_out, rx_b+0, tx_b+0, rx_p+0, tx_p+0
+		}
+		/^[^ ]/ {
+			flush()
+			ike_id=""; conn=""; rid=""; rip=""; vips=""; child_vips=""; est=""
+			ike_c=""; esp_c=""; spi_in=""; spi_out=""; rx_b=0; tx_b=0; rx_p=0; tx_p=0
+			if ($0 ~ /ESTABLISHED/) {
+				conn = $1; sub(/:$/, "", conn)
+				if (match($0, /#[0-9]+/)) ike_id = substr($0, RSTART+1, RLENGTH-1)
+			}
+			next
+		}
+		ike_id == "" { next }
+		/^  remote / {
+			s = index($0, sq)
+			if (s > 0) {
+				rest = substr($0, s + 1)
+				e = index(rest, sq)
+				if (e > 0) rid = substr(rest, 1, e - 1)
+			}
+			if (match($0, /@ [^ ]+/)) rip = substr($0, RSTART+2, RLENGTH-2)
+			line = $0
+			# Virtual IPs appear in the last [...] if multiple brackets exist (after [port])
+			if (match(line, /\[[0-9]+\] \[[^\]]+\]/)) {
+				sub(/^.*\[[0-9]+\] \[/, "", line)
+				sub(/\].*$/, "", line)
+				vips = line
+			}
+			next
+		}
+		/^  [A-Z0-9_]+-/ && ike_c == "" {
+			ike_c = $1
+			next
+		}
+		/^  established / {
+			line = $0
+			sub(/^  established /, "", line)
+			sub(/ ago.*$/, "", line)
+			est = line
+			next
+		}
+		/^  [^ ]+: #[0-9]+, reqid / {
+			if (match($0, /ESP:[^ ,]+/)) esp_c = substr($0, RSTART+4, RLENGTH-4)
+			next
+		}
+		/^    in / {
+			s = $2; sub(/,$/, "", s); spi_in = s
+			b = $3; sub(/,$/, "", b); rx_b += b + 0
+			p = $5; sub(/,$/, "", p); rx_p += p + 0
+			next
+		}
+		/^    out / {
+			s = $2; sub(/,$/, "", s); spi_out = s
+			b = $3; sub(/,$/, "", b); tx_b += b + 0
+			p = $5; sub(/,$/, "", p); tx_p += p + 0
+			next
+		}
+		/^    remote / {
+			line = $0
+			sub(/^    remote /, "", line)
+			gsub(/\/(32|128)/, "", line)
+			child_vips = line
+			next
+		}
+		END { flush() }
+	'
+}
+
+cert_expiry() {
+	[ -f "$1" ] || return 0
+	openssl x509 -in "$1" -noout -enddate 2>/dev/null | sed 's/^notAfter=//'
+}
+
+cert_subject() {
+	[ -f "$1" ] || return 0
+	openssl x509 -in "$1" -noout -subject 2>/dev/null | sed 's/^subject=//; s/^ *//'
+}
+
+cmd_status() {
+	local running=false enabled hostname ca_cn home_ssid hw_offload_cfg client_to_client mtu if_id
+	local ca_present=false ca_cert_present=false srv_present=false
+	local ca_subj="" ca_exp="" srv_subj="" srv_exp="" srv_san=""
+	local hw_supported=false hw_active=false
+	local c_state="" c_sess=0 c_rx=0 c_tx=0 c_drop=0
+	local i_state="" i_sas=0 i_rx_p=0 i_tx_p=0 i_rx_b=0 i_tx_b=0 i_exc=0 i_drop=0
+	local det_split sas_tmp
+
+	pidof charon >/dev/null 2>&1 && running=true
+	enabled=$(uci_get enabled 0)
+	hostname=$(uci_get hostname '')
+	ca_cn=$(uci_get ca_cn 'Home VPN CA')
+	home_ssid=$(uci_get home_ssid '')
+	hw_offload_cfg=$(uci_get hw_offload 0)
+	client_to_client=$(uci_get client_to_client 1)
+	mtu=$(uci_get mtu 1360)
+	if_id=$(uci_get if_id 1)
+	det_split=$(detect_split_subnets)
+
+	if [ -f "$CA_DIR/ca-key.pem" ] && [ -f "$CA_DIR/ca-cert.pem" ]; then
+		ca_present=true
+		ca_cert_present=true
+		ca_subj=$(cert_subject "$CA_DIR/ca-cert.pem")
+		ca_exp=$(cert_expiry "$CA_DIR/ca-cert.pem")
+	elif [ -f "$SWANCTL_DIR/x509ca/home-ca.pem" ]; then
+		ca_cert_present=true
+		ca_subj=$(cert_subject "$SWANCTL_DIR/x509ca/home-ca.pem")
+		ca_exp=$(cert_expiry "$SWANCTL_DIR/x509ca/home-ca.pem")
+	fi
+
+	if [ -f "$SWANCTL_DIR/x509/server-cert.pem" ] && [ -f "$SWANCTL_DIR/private/server-key.pem" ]; then
+		srv_present=true
+		srv_subj=$(cert_subject "$SWANCTL_DIR/x509/server-cert.pem")
+		srv_exp=$(cert_expiry "$SWANCTL_DIR/x509/server-cert.pem")
+		srv_san=$(openssl x509 -in "$SWANCTL_DIR/x509/server-cert.pem" -noout -ext subjectAltName 2>/dev/null | tail -n 1 | sed 's/^ *//')
+	fi
+
+	if [ -r "$CORE1_DBG/boot" ]; then
+		hw_supported=true
+		[ "$(cat "$CORE1_DBG/boot" 2>/dev/null)" = "1" ] && hw_active=true
+		if [ "$hw_active" = "true" ]; then
+			if [ -r "$CORE1_DBG/crypto" ]; then
+				eval "$(awk '
+					/^state:/ { printf "c_state=%s\n", $2 }
+					/^sessions:/ { printf "c_sess=%d\n", $2+0 }
+					/^rx_pkts:/ { printf "c_rx=%d\n", $2+0 }
+					/^tx_pkts:/ { printf "c_tx=%d\n", $2+0 }
+					/^drops:/ { printf "c_drop=%d\n", $2+0 }
+				' "$CORE1_DBG/crypto" 2>/dev/null)"
+			fi
+			if [ -r "$CORE1_DBG/ipsec" ]; then
+				eval "$(awk '
+					/^state:/ { printf "i_state=%s\n", $2 }
+					/^sa_active:/ { printf "i_sas=%d\n", $2+0 }
+					/^rx_pkts:/ { printf "i_rx_p=%d\n", $2+0 }
+					/^tx_pkts:/ { printf "i_tx_p=%d\n", $2+0 }
+					/^rx_bytes:/ { printf "i_rx_b=%d\n", $2+0 }
+					/^tx_bytes:/ { printf "i_tx_b=%d\n", $2+0 }
+					/^except:/ { printf "i_exc=%d\n", $2+0 }
+					/^drop:/ { printf "i_drop=%d\n", $2+0 }
+				' "$CORE1_DBG/ipsec" 2>/dev/null)"
+			fi
+		fi
+	fi
+
+	mkdir -p "$LIVE_DIR" 2>/dev/null || true
+	sas_tmp="/tmp/mx4300-ikev2-sas.$$"
+	parse_sas_tsv > "$sas_tmp"
+
+	# Cache per-profile live bytes so updown can record session bytes on disconnect.
+	if [ -s "$sas_tmp" ]; then
+		while IFS='	' read -r _id _conn _mode _prof _rid _rip _vips _est _ikec _espc _si _so _rxb _txb _rxp _txp; do
+			printf '%s %s\n' "${_rxb:-0}" "${_txb:-0}" > "$LIVE_DIR/${_prof}.${_mode}.bytes" 2>/dev/null || true
+		done < "$sas_tmp"
+	fi
+
+	# Collect unique profile names from managed PKI + stats + active SAs.
+	local names_tmp="/tmp/mx4300-ikev2-names.$$"
+	: > "$names_tmp"
+	if [ -d "$CLIENTS_DIR" ]; then
+		for d in "$CLIENTS_DIR"/*; do
+			[ -d "$d" ] && basename "$d" >> "$names_tmp"
+		done
+	fi
+	if [ -s "$sas_tmp" ]; then
+		cut -f4 "$sas_tmp" >> "$names_tmp"
+	fi
+	sort -u "$names_tmp" -o "$names_tmp" 2>/dev/null || true
+
+	local active_sas_count=0 total_live_rx=0 total_live_tx=0 total_hist_rx=0 total_hist_tx=0
+	if [ -s "$sas_tmp" ]; then
+		active_sas_count=$(wc -l < "$sas_tmp" | tr -d ' ')
+	fi
+
+	printf '{'
+	printf '"service_running":%s,' "$running"
+	printf '"enabled":%s,' "$([ "$enabled" = "1" ] && echo true || echo false)"
+	printf '"hostname":%s,' "$(json_str "$hostname")"
+	printf '"ca_cn":%s,' "$(json_str "$ca_cn")"
+	printf '"home_ssid":%s,' "$(json_str "$home_ssid")"
+	printf '"detected_split_subnets":%s,' "$(json_str "$det_split")"
+	printf '"client_to_client":%s,' "$([ "$client_to_client" = "1" ] && echo true || echo false)"
+	printf '"mtu":%s,' "${mtu:-1360}"
+	printf '"if_id":%s,' "${if_id:-1}"
+	printf '"pki":{"ca_present":%s,"ca_cert_present":%s,"server_cert_present":%s,"ca_subject":%s,"ca_expiry":%s,"server_subject":%s,"server_expiry":%s,"server_san":%s},' \
+		"$ca_present" "$ca_cert_present" "$srv_present" \
+		"$(json_str "$ca_subj")" "$(json_str "$ca_exp")" \
+		"$(json_str "$srv_subj")" "$(json_str "$srv_exp")" "$(json_str "$srv_san")"
+	printf '"hw":{"supported":%s,"configured":%s,"active":%s,"crypto_state":%s,"crypto_sessions":%d,"crypto_rx_pkts":%d,"crypto_tx_pkts":%d,"crypto_drops":%d,"ipsec_state":%s,"ipsec_sas":%d,"ipsec_rx_pkts":%d,"ipsec_tx_pkts":%d,"ipsec_rx_bytes":%d,"ipsec_tx_bytes":%d,"ipsec_except":%d,"ipsec_drop":%d},' \
+		"$hw_supported" "$([ "$hw_offload_cfg" = "1" ] && echo true || echo false)" "$hw_active" \
+		"$(json_str "$c_state")" "$c_sess" "$c_rx" "$c_tx" "$c_drop" \
+		"$(json_str "$i_state")" "$i_sas" "$i_rx_p" "$i_tx_p" "$i_rx_b" "$i_tx_b" "$i_exc" "$i_drop"
+	printf '"active_sas":%d,' "$active_sas_count"
+
+	# Profiles array
+	printf '"profiles":['
+	local first_p=1 name
+	while IFS= read -r name; do
+		[ -n "$name" ] || continue
+		local cdir="$CLIENTS_DIR/$name"
+		local managed=false status="external" created=0 serial="" revoked_at=0 note="" expiry=""
+		if [ -d "$cdir" ]; then
+			managed=true
+			status="active"
+			if [ -f "$cdir/meta" ]; then
+				while IFS='=' read -r k v; do
+					case "$k" in
+						created) created="${v:-0}" ;;
+						serial) serial="$v" ;;
+						status) status="${v:-active}" ;;
+						revoked_at) revoked_at="${v:-0}" ;;
+						note) note="$v" ;;
+					esac
+				done < "$cdir/meta"
+			fi
+			[ -f "$cdir/cert.pem" ] && expiry=$(cert_expiry "$cdir/cert.pem")
+		fi
+
+		local sessions=0 last_seen=0 last_ip="" last_mode="" hist_rx=0 hist_tx=0
+		if [ -f "$STATS_DIR/$name.stat" ]; then
+			while IFS='=' read -r k v; do
+				case "$k" in
+					sessions) sessions="${v:-0}" ;;
+					last_seen) last_seen="${v:-0}" ;;
+					last_ip) last_ip="$v" ;;
+					last_mode) last_mode="$v" ;;
+					total_rx) hist_rx="${v:-0}" ;;
+					total_tx) hist_tx="${v:-0}" ;;
+				esac
+			done < "$STATS_DIR/$name.stat"
+		fi
+		total_hist_rx=$((total_hist_rx + hist_rx))
+		total_hist_tx=$((total_hist_tx + hist_tx))
+
+		local connected=false live_rx=0 live_tx=0 live_modes="" live_vips="" live_rip="" live_est="" live_cipher="" live_spi_in="" live_spi_out=""
+		if [ -s "$sas_tmp" ]; then
+			while IFS='	' read -r _id _conn _mode _prof _rid _rip _vips _est _ikec _espc _si _so _rxb _txb _rxp _txp; do
+				[ "$_prof" = "$name" ] || continue
+				connected=true
+				live_rx=$((live_rx + ${_rxb:-0}))
+				live_tx=$((live_tx + ${_txb:-0}))
+				case ",$live_modes," in
+					*",$_mode,"*) ;;
+					*) live_modes="${live_modes:+$live_modes,}$_mode" ;;
+				esac
+				[ -n "$_vips" ] && live_vips="${live_vips:+$live_vips }$_vips"
+				[ -n "$_rip" ] && live_rip="$_rip"
+				[ -n "$_est" ] && live_est="$_est"
+				[ -n "$_espc" ] && live_cipher="$_espc"
+				[ -n "$_si" ] && live_spi_in="$_si"
+				[ -n "$_so" ] && live_spi_out="$_so"
+			done < "$sas_tmp"
+		fi
+		total_live_rx=$((total_live_rx + live_rx))
+		total_live_tx=$((total_live_tx + live_tx))
+
+		[ "$first_p" -eq 1 ] && first_p=0 || printf ','
+		printf '{'
+		printf '"name":%s,' "$(json_str "$name")"
+		printf '"managed":%s,' "$managed"
+		printf '"status":%s,' "$(json_str "$status")"
+		printf '"created":%s,' "${created:-0}"
+		printf '"revoked_at":%s,' "${revoked_at:-0}"
+		printf '"serial":%s,' "$(json_str "$serial")"
+		printf '"expiry":%s,' "$(json_str "$expiry")"
+		printf '"note":%s,' "$(json_str "$note")"
+		printf '"connected":%s,' "$connected"
+		printf '"active_mode":%s,' "$(json_str "$live_modes")"
+		printf '"vips":%s,' "$(json_str "$live_vips")"
+		printf '"remote_ip":%s,' "$(json_str "$live_rip")"
+		printf '"established":%s,' "$(json_str "$live_est")"
+		printf '"cipher":%s,' "$(json_str "$live_cipher")"
+		printf '"spi_in":%s,' "$(json_str "$live_spi_in")"
+		printf '"spi_out":%s,' "$(json_str "$live_spi_out")"
+		printf '"live_rx":%s,' "$live_rx"
+		printf '"live_tx":%s,' "$live_tx"
+		printf '"sessions":%s,' "${sessions:-0}"
+		printf '"last_seen":%s,' "${last_seen:-0}"
+		printf '"last_ip":%s,' "$(json_str "$last_ip")"
+		printf '"last_mode":%s,' "$(json_str "$last_mode")"
+		printf '"total_rx":%s,' "$((hist_rx + live_rx))"
+		printf '"total_tx":%s' "$((hist_tx + live_tx))"
+		printf '}'
+	done < "$names_tmp"
+	printf '],'
+
+	printf '"traffic":{"live_rx":%s,"live_tx":%s,"total_rx":%s,"total_tx":%s},' \
+		"$total_live_rx" "$total_live_tx" "$((total_hist_rx + total_live_rx))" "$((total_hist_tx + total_live_tx))"
+
+	# History array (newest first, up to 50)
+	printf '"history":['
+	if [ -f "$HISTORY_FILE" ] && [ -s "$HISTORY_FILE" ]; then
+		tail -n 50 "$HISTORY_FILE" | awk -F'\t' '
+			function esc(s) {
+				gsub(/\\/, "\\\\", s)
+				gsub(/"/, "\\\"", s)
+				gsub(/\r/, "", s)
+				return "\"" s "\""
+			}
+			{ lines[NR] = $0 }
+			END {
+				first = 1
+				for (i = NR; i >= 1; i--) {
+					n = split(lines[i], f, "\t")
+					if (n < 3) continue
+					if (!first) printf ","
+					first = 0
+					printf "{\"time\":%d,\"event\":%s,\"profile\":%s,\"mode\":%s,\"remote_ip\":%s,\"vips\":%s,\"rx\":%d,\"tx\":%d,\"duration\":%d}", \
+						f[1]+0, esc(f[2]), esc(f[3]), esc(f[4]), esc(f[5]), esc(f[6]), f[7]+0, f[8]+0, f[9]+0
+				}
+			}
+		'
+	fi
+	printf ']}\n'
+
+	rm -f "$sas_tmp" "$names_tmp"
+}
+
+case "${1:-}" in
+	status)
+		cmd_status
+		;;
+	init-pki)
+		shift
+		cmd_init_pki "${1:-}" "${2:-}"
+		;;
+	reissue-server)
+		shift
+		cmd_reissue_server "${1:-}"
+		;;
+	issue)
+		shift
+		cmd_issue "${1:-}" "${2:-}"
+		;;
+	revoke)
+		shift
+		cmd_revoke "${1:-}"
+		;;
+	delete)
+		shift
+		cmd_delete "${1:-}"
+		;;
+	disconnect)
+		shift
+		cmd_disconnect "${1:-}"
+		;;
+	export)
+		shift
+		cmd_export "${1:-}" "${2:-}"
+		;;
+	hw-offload)
+		shift
+		cmd_hw_offload "${1:-}"
+		;;
+	clear-history)
+		cmd_clear_history
+		;;
+	apply)
+		cmd_apply
+		;;
+	*)
+		printf 'Usage: %s {status|init-pki|reissue-server|issue|revoke|delete|disconnect|export|hw-offload|clear-history|apply}\n' "$0" >&2
+		exit 1
+		;;
+esac

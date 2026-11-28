@@ -1,0 +1,168 @@
+#!/bin/sh
+# strongSwan updown hook for mx4300-ikev2.
+# Records per-profile connection stats and a bounded event history without
+# modifying firewall rules (fw4 manages the xfrm0 vpn zone statically).
+
+STATE_DIR="/etc/mx4300-ikev2"
+STATS_DIR="$STATE_DIR/stats"
+HISTORY_FILE="$STATE_DIR/history.tsv"
+LIVE_DIR="/tmp/mx4300-ikev2-live"
+LOCK_DIR="/tmp/mx4300-ikev2-updown.lock"
+MAX_HISTORY=200
+
+case "$PLUTO_VERB" in
+	up-client|up-client-v6)
+		EVENT="up"
+		;;
+	down-client|down-client-v6)
+		EVENT="down"
+		;;
+	*)
+		exit 0
+		;;
+esac
+
+RAW_ID="${PLUTO_PEER_ID:-unknown}"
+PROFILE="${RAW_ID%%@*}"
+PROFILE=$(printf '%s' "$PROFILE" | tr -cd 'A-Za-z0-9._-')
+[ -n "$PROFILE" ] || PROFILE="unknown"
+
+case "${PLUTO_CONNECTION:-}:$RAW_ID" in
+	*full*) MODE="full" ;;
+	*) MODE="split" ;;
+esac
+
+REMOTE_IP="${PLUTO_PEER:-}"
+VIP="${PLUTO_PEER_CLIENT%%/*}"
+NOW=$(date +%s)
+
+mkdir -p "$STATS_DIR" "$LIVE_DIR" 2>/dev/null || exit 0
+
+# Serialize concurrent dual-stack (IPv4 + IPv6) updown invocations.
+i=0
+while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+	i=$((i + 1))
+	[ "$i" -ge 20 ] && break
+	sleep 1 2>/dev/null || break
+done
+trap 'rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+
+STAT_FILE="$STATS_DIR/$PROFILE.stat"
+sessions=0
+last_seen=0
+last_ip=""
+last_mode=""
+total_rx=0
+total_tx=0
+
+if [ -f "$STAT_FILE" ]; then
+	while IFS='=' read -r k v; do
+		case "$k" in
+			sessions) sessions="${v:-0}" ;;
+			last_seen) last_seen="${v:-0}" ;;
+			last_ip) last_ip="$v" ;;
+			last_mode) last_mode="$v" ;;
+			total_rx) total_rx="${v:-0}" ;;
+			total_tx) total_tx="${v:-0}" ;;
+		esac
+	done < "$STAT_FILE"
+fi
+
+# Merge twin IPv4/IPv6 events occurring within 5 seconds for the same session.
+merged=0
+if [ -f "$HISTORY_FILE" ]; then
+	last_line=$(tail -n 1 "$HISTORY_FILE" 2>/dev/null)
+	if [ -n "$last_line" ]; then
+		IFS='	' read -r h_ts h_ev h_prof h_mode h_rip h_vip h_rx h_tx h_dur <<EOF
+$last_line
+EOF
+		if [ "$h_ev" = "$EVENT" ] && [ "$h_prof" = "$PROFILE" ] && [ "$h_mode" = "$MODE" ] && [ "$h_rip" = "$REMOTE_IP" ]; then
+			dt=$((NOW - ${h_ts:-0}))
+			if [ "$dt" -ge 0 ] && [ "$dt" -le 5 ]; then
+				new_vip="$h_vip"
+				case " $h_vip " in
+					*" $VIP "*) ;;
+					*) [ -n "$VIP" ] && new_vip="${h_vip:+$h_vip }$VIP" ;;
+				esac
+				tmp="$HISTORY_FILE.tmp.$$"
+				sed '$d' "$HISTORY_FILE" > "$tmp" 2>/dev/null
+				printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+					"$h_ts" "$h_ev" "$h_prof" "$h_mode" "$h_rip" "$new_vip" "${h_rx:-0}" "${h_tx:-0}" "${h_dur:-0}" >> "$tmp"
+				mv "$tmp" "$HISTORY_FILE"
+				merged=1
+			fi
+		fi
+	fi
+fi
+
+if [ "$EVENT" = "up" ]; then
+	if [ "$merged" -eq 0 ]; then
+		sessions=$((sessions + 1))
+		printf '%s\n' "$NOW" > "$LIVE_DIR/$PROFILE.$MODE.start"
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t0\t0\t0\n' \
+			"$NOW" "up" "$PROFILE" "$MODE" "$REMOTE_IP" "$VIP" >> "$HISTORY_FILE"
+	fi
+	last_seen="$NOW"
+	last_ip="$REMOTE_IP"
+	last_mode="$MODE"
+else
+	rx=0
+	tx=0
+	dur=0
+	if [ "$merged" -eq 0 ]; then
+		# Try to read live bytes cached by status or still visible in swanctl.
+		if [ -f "$LIVE_DIR/$PROFILE.$MODE.bytes" ]; then
+			IFS=' ' read -r rx tx < "$LIVE_DIR/$PROFILE.$MODE.bytes" 2>/dev/null
+			rm -f "$LIVE_DIR/$PROFILE.$MODE.bytes"
+		fi
+		if [ "${rx:-0}" -eq 0 ] && [ "${tx:-0}" -eq 0 ] && command -v swanctl >/dev/null 2>&1; then
+			sa_bytes=$(swanctl --list-sas 2>/dev/null | awk -v id="$RAW_ID" -v sq="'" '
+				/^[^ ]/ { hit=0 }
+				/remote / { if (index($0, sq id sq) > 0) hit=1 }
+				hit && /^    in / { gsub(/,/, "", $3); rx += $3 }
+				hit && /^    out / { gsub(/,/, "", $3); tx += $3 }
+				END { printf "%d %d\n", rx+0, tx+0 }
+			')
+			IFS=' ' read -r rx tx <<EOF
+$sa_bytes
+EOF
+		fi
+		if [ -f "$LIVE_DIR/$PROFILE.$MODE.start" ]; then
+			start_ts=$(cat "$LIVE_DIR/$PROFILE.$MODE.start" 2>/dev/null)
+			rm -f "$LIVE_DIR/$PROFILE.$MODE.start"
+			case "$start_ts" in
+				*[!0-9]*|"") ;;
+				*) [ "$NOW" -ge "$start_ts" ] && dur=$((NOW - start_ts)) ;;
+			esac
+		fi
+		case "$rx" in *[!0-9]*|"") rx=0 ;; esac
+		case "$tx" in *[!0-9]*|"") tx=0 ;; esac
+		total_rx=$((total_rx + rx))
+		total_tx=$((total_tx + tx))
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+			"$NOW" "down" "$PROFILE" "$MODE" "$REMOTE_IP" "$VIP" "$rx" "$tx" "$dur" >> "$HISTORY_FILE"
+	fi
+	last_seen="$NOW"
+	[ -n "$REMOTE_IP" ] && last_ip="$REMOTE_IP"
+	last_mode="$MODE"
+fi
+
+# Trim history to MAX_HISTORY lines.
+if [ -f "$HISTORY_FILE" ]; then
+	lines=$(wc -l < "$HISTORY_FILE" 2>/dev/null || echo 0)
+	if [ "$lines" -gt "$MAX_HISTORY" ]; then
+		tail -n "$MAX_HISTORY" "$HISTORY_FILE" > "$HISTORY_FILE.tmp.$$" && mv "$HISTORY_FILE.tmp.$$" "$HISTORY_FILE"
+	fi
+fi
+
+cat > "$STAT_FILE.tmp.$$" <<EOF
+sessions=$sessions
+last_seen=$last_seen
+last_ip=$last_ip
+last_mode=$last_mode
+total_rx=$total_rx
+total_tx=$total_tx
+EOF
+mv "$STAT_FILE.tmp.$$" "$STAT_FILE"
+
+exit 0

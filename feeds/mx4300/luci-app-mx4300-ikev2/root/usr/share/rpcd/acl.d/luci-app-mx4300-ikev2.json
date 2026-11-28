@@ -1,0 +1,58 @@
+{
+	"luci-app-mx4300-ikev2": {
+		"description": "Grant access to IKEv2 VPN manager (mx4300-ikev2)",
+		"read": {
+			"file": {
+				"/usr/sbin/mx4300-ikev2 status": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 export *": [
+					"exec"
+				]
+			},
+			"uci": [
+				"mx4300-ikev2"
+			]
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/mx4300-ikev2 init-pki": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 init-pki *": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 reissue-server": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 reissue-server *": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 issue *": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 revoke *": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 delete *": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 disconnect *": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 hw-offload *": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 clear-history": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 apply": [
+					"exec"
+				]
+			},
+			"uci": [
+				"mx4300-ikev2"
+			]
+		}
+	}
+}

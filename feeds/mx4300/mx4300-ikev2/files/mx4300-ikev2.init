@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# IKEv2/IPsec VPN server manager (see /usr/sbin/mx4300-ikev2).
+START=96
+USE_PROCD=1
+
+start_service() {
+	/usr/sbin/mx4300-ikev2 apply
+}
+
+reload_service() {
+	/usr/sbin/mx4300-ikev2 apply
+}
+
+service_triggers() {
+	procd_add_reload_trigger mx4300-ikev2
+}
