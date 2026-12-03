@@ -341,7 +341,10 @@ jobs:
           gh issue list --state open --label upstream-held --json number,title \
             --jq '.[] | "\(.number) \(.title | sub("^Upstream held back: "; ""))"' |
           while read -r n rel; do
-            # Release names are <prefix><yyyy.mm.dd>, so they sort as text
+            # Strip trailing third-party changes (", passwall_...") and leading
+            # "feeds of " so release names (<prefix><yyyy.mm.dd>) sort as text
+            rel=${rel%%,*}
+            rel=${rel#feeds of }
             [ "$rel" \> "$OPENWRT_RELEASE" ] && continue
             gh issue close "$n" --comment "Superseded: $TAG was built with $OPENWRT_RELEASE." || true
           done

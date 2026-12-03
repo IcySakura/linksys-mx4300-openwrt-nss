@@ -75,8 +75,10 @@ if [ ! -d "$SRC/.git" ]; then
 fi
 
 cd "$SRC"
+git config user.name mx4300-nss-build
+git config user.email mx4300-nss-build@localhost
 stamp() { (echo "$OPENWRT_URL $OPENWRT_COMMIT"; cat "$TOP"/patches/*.patch) | sha256sum | cut -d' ' -f1; }
-am() { git -c user.name=mx4300-nss-build -c user.email=mx4300-nss-build@localhost am -q --keep-cr "$@"; }
+am() { git am -q --keep-cr "$@"; }
 
 # The patches do not apply to a newer upstream as they are (its lines next to
 # ours moved or changed). Merge them three-way from the commit they were made
