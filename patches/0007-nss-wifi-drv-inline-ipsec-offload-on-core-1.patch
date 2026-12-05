@@ -82,7 +82,7 @@ index 13f156d63d..927fb8e1c1 100644
  ccflags-y += -I$(src)/include
  ccflags-y += -DCONFIG_NSS_WIFI_DRV=1
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index d5aee4aae6..786da726ec 100644
+index c2ef6c47ff..2493bac00b 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
 @@ -37,6 +37,7 @@
@@ -105,7 +105,7 @@ index d5aee4aae6..786da726ec 100644
  
  	if (core->id == 0)
  		qca_ppe_fw_carrier_set(core->conduit, NULL);
-@@ -1208,8 +1211,8 @@ static void nss_core_restart(struct work_struct *work)
+@@ -1213,8 +1216,8 @@ static void nss_core_restart(struct work_struct *work)
  			ret = nss_core_boot(core);
  	if (!ret && READ_ONCE(core->running)) {
  		nss_c2c_try_setup();
@@ -116,7 +116,7 @@ index d5aee4aae6..786da726ec 100644
  	}
  	/* After a fault the radios' interfaces are registered with the dead
  	 * instance; after a WLAN reset they are about to register again.
-@@ -1269,8 +1272,8 @@ static int nss_boot_set(void *data, u64 val)
+@@ -1274,8 +1277,8 @@ static int nss_boot_set(void *data, u64 val)
  
  	nss_c2c_try_setup();
  
@@ -127,7 +127,7 @@ index d5aee4aae6..786da726ec 100644
  
  	if (core->id == 0) {
  		nss_phys_arm_ports(core);
-@@ -1716,6 +1719,13 @@ static int nss_crypto_show(struct seq_file *s, void *unused)
+@@ -1724,6 +1727,13 @@ static int nss_crypto_show(struct seq_file *s, void *unused)
  }
  DEFINE_SHOW_ATTRIBUTE(nss_crypto);
  
@@ -141,7 +141,7 @@ index d5aee4aae6..786da726ec 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -1940,9 +1950,12 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1948,9 +1958,12 @@ static int nss_probe(struct platform_device *pdev)
  	debugfs_create_file("load", 0400, core->debugfs, core, &nss_load_fops);
  	debugfs_create_file("c2c", 0600, core->debugfs, core, &nss_c2c_fops);
  
@@ -155,7 +155,7 @@ index d5aee4aae6..786da726ec 100644
  
  	if (core->id == 0) {
  		debugfs_create_file("wifili_start", 0400, core->debugfs, core,
-@@ -2033,12 +2046,18 @@ static int __init nss_module_init(void)
+@@ -2041,12 +2054,18 @@ static int __init nss_module_init(void)
  	if (ret)
  		goto mc;
  
@@ -175,7 +175,7 @@ index d5aee4aae6..786da726ec 100644
  redir:
  	nss_redir_exit();
  mc:
-@@ -2053,6 +2072,7 @@ module_init(nss_module_init);
+@@ -2061,6 +2080,7 @@ module_init(nss_module_init);
  static void __exit nss_module_exit(void)
  {
  	platform_driver_unregister(&nss_driver);

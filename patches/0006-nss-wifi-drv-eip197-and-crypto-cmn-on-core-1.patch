@@ -33,7 +33,7 @@ index 75968008a3..13f156d63d 100644
  ccflags-y += -I$(src)/include
  ccflags-y += -DCONFIG_NSS_WIFI_DRV=1
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index 18eb745648..d5aee4aae6 100644
+index 7a6f4af890..c2ef6c47ff 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
 @@ -36,6 +36,7 @@
@@ -54,7 +54,7 @@ index 18eb745648..d5aee4aae6 100644
  	if (core->id == 0)
  		qca_ppe_fw_carrier_set(core->conduit, NULL);
  	writel(1, core->nphys + NSS_CORE_RESET_CTRL);
-@@ -1202,8 +1206,11 @@ static void nss_core_restart(struct work_struct *work)
+@@ -1207,8 +1211,11 @@ static void nss_core_restart(struct work_struct *work)
  	scoped_guard(mutex, &core->lock)
  		if (READ_ONCE(core->up) && !core->loaded)
  			ret = nss_core_boot(core);
@@ -67,7 +67,7 @@ index 18eb745648..d5aee4aae6 100644
  	/* After a fault the radios' interfaces are registered with the dead
  	 * instance; after a WLAN reset they are about to register again.
  	 */
-@@ -1262,6 +1269,9 @@ static int nss_boot_set(void *data, u64 val)
+@@ -1267,6 +1274,9 @@ static int nss_boot_set(void *data, u64 val)
  
  	nss_c2c_try_setup();
  
@@ -77,7 +77,7 @@ index 18eb745648..d5aee4aae6 100644
  	if (core->id == 0) {
  		nss_phys_arm_ports(core);
  		/* The radios' interfaces registered with the last instance. */
-@@ -1699,6 +1709,13 @@ static const struct file_operations nss_c2c_fops = {
+@@ -1707,6 +1717,13 @@ static const struct file_operations nss_c2c_fops = {
  	.release = single_release,
  };
  
@@ -91,7 +91,7 @@ index 18eb745648..d5aee4aae6 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -1923,6 +1940,10 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1931,6 +1948,10 @@ static int nss_probe(struct platform_device *pdev)
  	debugfs_create_file("load", 0400, core->debugfs, core, &nss_load_fops);
  	debugfs_create_file("c2c", 0600, core->debugfs, core, &nss_c2c_fops);
  

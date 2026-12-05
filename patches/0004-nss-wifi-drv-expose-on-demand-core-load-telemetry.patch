@@ -1,20 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 12:00:32 -0800
-Subject: [PATCH 1/4] nss-wifi-drv: expose on-demand core load telemetry
+Subject: [PATCH 4/7] nss-wifi-drv: expose on-demand core load telemetry
 
 Read /sys/kernel/debug/<core>/load to temporarily enable the firmware's
 COREFREQ instruction-count reports for 200 ms, report min/avg/max core
 utilization, and turn the reports back off. Normal operation keeps load
 reports disabled for zero background overhead.
 ---
- package/kernel/nss-wifi-drv/src/nss_core.c | 226 ++++++++++++++++++++-
- package/kernel/nss-wifi-drv/src/nss_drv.h  |  22 ++
+ package/kernel/nss-wifi-drv/src/nss_core.c | 234 ++++++++++++++++++++-
+ package/kernel/nss-wifi-drv/src/nss_drv.h  |  23 ++
  package/kernel/nss-wifi-drv/src/nss_ring.c |   1 +
- 3 files changed, 245 insertions(+), 4 deletions(-)
+ 3 files changed, 254 insertions(+), 4 deletions(-)
 
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index 3a26ba8668..b59f15c5fe 100644
+index 82ff0fd096..c2d7f95e5e 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
 @@ -22,6 +22,7 @@
@@ -34,7 +34,7 @@ index 3a26ba8668..b59f15c5fe 100644
  	qca_ppe_fw_carrier_set(core->conduit, NULL);
  	writel(1, core->nphys + NSS_CORE_RESET_CTRL);
  
-@@ -793,9 +796,11 @@ int nss_wifi_pool_set(struct nss_core *core, u32 payloads)
+@@ -798,9 +801,11 @@ int nss_wifi_pool_set(struct nss_core *core, u32 payloads)
   * a second until told not to, and this driver scales nothing. It is told
   * the rate the core already runs at, so the clock is not moved by this.
   */
@@ -47,7 +47,7 @@ index 3a26ba8668..b59f15c5fe 100644
  
  struct nss_corefreq_msg {
  	struct nss_cmn_msg cm;
-@@ -806,7 +811,12 @@ struct nss_corefreq_msg {
+@@ -811,7 +816,12 @@ struct nss_corefreq_msg {
  	s32 ack;
  };
  
@@ -61,7 +61,7 @@ index 3a26ba8668..b59f15c5fe 100644
  {
  	struct nss_corefreq_msg m = {};
  	int ret;
-@@ -818,10 +828,56 @@ static void nss_core_stats_off(struct nss_core *core)
+@@ -823,10 +833,61 @@ static void nss_core_stats_off(struct nss_core *core)
  	m.cm.type = NSS_COREFREQ_CHANGE;
  	m.frequency = clk_get_rate(core->clks[NSS_CLK_CORE].clk);
  	m.start_or_end = 1;
@@ -82,7 +82,9 @@ index 3a26ba8668..b59f15c5fe 100644
 +	dev_info(core->dev, "load reports off at %lu Hz: %d ack %d\n",
 +		 clk_get_rate(core->clks[NSS_CLK_CORE].clk), ret, ack);
 +}
-+
+ 
+-	dev_info(core->dev, "load reports off at %u Hz: %d ack %d\n",
+-		 m.frequency, ret, m.ack);
 +void nss_core_load_notify(struct nss_core *core, const struct nss_cmn_msg *ncm,
 +			  u32 len)
 +{
@@ -98,9 +100,7 @@ index 3a26ba8668..b59f15c5fe 100644
 +		return;
 +
 +	inst = sm->inst_cnt_total;
- 
--	dev_info(core->dev, "load reports off at %u Hz: %d ack %d\n",
--		 m.frequency, ret, m.ack);
++
 +	guard(spinlock_bh)(&core->load_lock);
 +	if (!core->load_sampling)
 +		return;
@@ -111,6 +111,11 @@ index 3a26ba8668..b59f15c5fe 100644
 +		core->load_skip_first = false;
 +		return;
 +	}
++	/* Discard impossible spikes (e.g. stale cumulative count or 32-bit
++	 * firmware counter wrap).
++	 */
++	if (core->load_max_inst && inst > core->load_max_inst * 2)
++		return;
 +	core->load_inst_sum += inst;
 +	if (inst < core->load_inst_min)
 +		core->load_inst_min = inst;
@@ -120,7 +125,7 @@ index 3a26ba8668..b59f15c5fe 100644
  }
  
  static int nss_core_boot(struct nss_core *core)
-@@ -1248,6 +1304,161 @@ static int nss_mesh_show(struct seq_file *s, void *unused)
+@@ -1271,6 +1332,164 @@ static int nss_mesh_show(struct seq_file *s, void *unused)
  }
  DEFINE_SHOW_ATTRIBUTE(nss_mesh);
  
@@ -159,7 +164,10 @@ index 3a26ba8668..b59f15c5fe 100644
 +		return 0;
 +	}
 +
++	u32 max_inst = clk_get_rate(core->clks[NSS_CLK_CORE].clk) / 1000;
++
 +	scoped_guard(spinlock_bh, &core->load_lock) {
++		core->load_max_inst = max_inst;
 +		core->load_inst_sum = 0;
 +		core->load_inst_min = U32_MAX;
 +		core->load_inst_max = 0;
@@ -282,7 +290,7 @@ index 3a26ba8668..b59f15c5fe 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -1352,6 +1563,7 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1375,6 +1594,7 @@ static int nss_probe(struct platform_device *pdev)
  	INIT_WORK(&core->restart, nss_core_restart);
  	INIT_WORK(&core->arm, nss_phys_work);
  	INIT_WORK(&core->edma_reset, nss_edma_reset_work);
@@ -290,7 +298,7 @@ index 3a26ba8668..b59f15c5fe 100644
  
  	ret = devm_mutex_init(dev, &core->lock);
  	if (ret)
-@@ -1435,6 +1647,10 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1458,6 +1678,10 @@ static int nss_probe(struct platform_device *pdev)
  	core->edma_stale = true;
  
  	platform_set_drvdata(pdev, core);
@@ -301,7 +309,7 @@ index 3a26ba8668..b59f15c5fe 100644
  	nss_wifili_bind(core);
  	nss_flow_bind(core);
  	nss_mc_bind(core);
-@@ -1466,6 +1682,8 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1489,6 +1713,8 @@ static int nss_probe(struct platform_device *pdev)
  			    &nss_mesh_fops);
  	debugfs_create_file("redir", 0400, core->debugfs, core,
  			    &nss_redir_fops);
@@ -311,7 +319,7 @@ index 3a26ba8668..b59f15c5fe 100644
  	return 0;
  }
 diff --git a/package/kernel/nss-wifi-drv/src/nss_drv.h b/package/kernel/nss-wifi-drv/src/nss_drv.h
-index 1d34cb20aa..869c685000 100644
+index daed710412..658ccffbf1 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_drv.h
 +++ b/package/kernel/nss-wifi-drv/src/nss_drv.h
 @@ -85,6 +85,7 @@ unsigned int nss_pool_ceiling(void);
@@ -337,7 +345,7 @@ index 1d34cb20aa..869c685000 100644
  struct nss_core {
  	struct device *dev;
  	const struct nss_soc *soc;
-@@ -455,6 +464,17 @@ struct nss_core {
+@@ -455,6 +464,18 @@ struct nss_core {
  	spinlock_t lent_lock;
  	struct completion booted;
  
@@ -351,11 +359,12 @@ index 1d34cb20aa..869c685000 100644
 +	u32 load_inst_min;
 +	u32 load_inst_max;
 +	u32 load_samples;
++	u32 load_max_inst;
 +
  	struct clk_bulk_data clks[];
  };
  
-@@ -468,6 +488,8 @@ void nss_pbuf_pool_free(struct nss_core *core);
+@@ -468,6 +489,8 @@ void nss_pbuf_pool_free(struct nss_core *core);
  void nss_core_stop(struct nss_core *core);
  void nss_core_fault(struct nss_core *core);
  void nss_core_resume(struct nss_core *core);
