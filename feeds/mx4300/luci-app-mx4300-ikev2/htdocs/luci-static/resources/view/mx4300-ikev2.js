@@ -36,6 +36,13 @@ const CSS = `
 .ikev2-pass-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 12px; }
 .ikev2-pass-row code { padding: 4px 8px; border-radius: 4px; background: var(--background-color-medium, rgba(0, 0, 0, .06)); font-size: 13px; }
 .ikev2-more { margin-top: 8px; }
+.ikev2-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.ikev2-chips .label { font-size: 11px; }
+.ikev2-modal-group { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border-color-medium, rgba(0, 0, 0, .12)); }
+.ikev2-modal-group:first-child { padding-top: 0; margin-top: 0; border-top: 0; }
+.ikev2-modal-group h5 { margin: 0 0 2px; font-size: 14px; }
+.ikev2-modal-hint { margin: 0 0 10px; font-size: 12px; color: var(--text-color-medium, #6b7280); }
+.ikev2-modal-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border-color-medium, rgba(0, 0, 0, .12)); }
 `;
 
 function api(args, raw) {
@@ -423,6 +430,202 @@ return view.extend({
 		}).catch(e => ui.addNotification(null, E('p', {}, e.message), 'danger'));
 	},
 
+	handleReissueClient(name) {
+		ui.showModal(_('Reissue certificate for %s?').format(name), [
+			E('p', {}, _('Generates a new ECDSA P-256 key and certificate for "%s", revokes the old certificate in the CRL, and disconnects any active session. Your note, static IP, mode, and On-Demand settings are preserved.').format(name)),
+			E('p', {}, E('strong', {}, _('You will need to re-download and install the new .mobileconfig (or .p12) on the device.'))),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Cancel')), ' ',
+				E('button', {
+					'class': 'btn cbi-button-action important',
+					'click': ui.createHandlerFn(this, () => {
+						ui.hideModal();
+						return api([ 'reissue', name ]).then(() => {
+							ui.addNotification(null, E('p', {}, _('Reissued certificate for "%s". Re-download the profile to install it on the device.').format(name)), 'info');
+							return this.refresh();
+						}).catch(e => ui.addNotification(null, E('p', {}, e.message), 'danger'));
+					})
+				}, _('Reissue Certificate'))
+			])
+		]);
+	},
+
+	handleEditModal(profile) {
+		const st = this.status || {};
+		const noteInput = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'value': profile.note || '',
+			'placeholder': _('e.g. Owner, device model, or purpose')
+		});
+		const modeSelect = E('select', { 'class': 'cbi-input-select' }, [
+			E('option', { 'value': 'both', 'selected': (profile.mode || 'both') === 'both' ? '' : null }, _('Split & Full (default)')),
+			E('option', { 'value': 'split', 'selected': profile.mode === 'split' ? '' : null }, _('Split tunnel only (home networks only)')),
+			E('option', { 'value': 'full', 'selected': profile.mode === 'full' ? '' : null }, _('Full tunnel only (all traffic)'))
+		]);
+		const ip4Input = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'value': profile.static_ip4 || '',
+			'placeholder': _('Automatic (from dynamic pool)')
+		});
+		const ip6Input = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'value': profile.static_ip6 || '',
+			'placeholder': _('Automatic (from dynamic pool)')
+		});
+		const dispInput = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'value': profile.display_name || '',
+			'placeholder': 'Home VPN'
+		});
+		const homeLabel = st.home_ssid
+			? _('Default (disconnect on home Wi-Fi "%s")').format(st.home_ssid)
+			: _('Default (follow global Home Wi-Fi SSID)');
+		const odSelect = E('select', { 'class': 'cbi-input-select' }, [
+			E('option', { 'value': 'default', 'selected': (profile.ondemand || 'default') === 'default' ? '' : null }, homeLabel),
+			E('option', { 'value': 'custom', 'selected': profile.ondemand === 'custom' ? '' : null }, _('Custom Wi-Fi exclusions')),
+			E('option', { 'value': 'always', 'selected': profile.ondemand === 'always' ? '' : null }, _('Always auto-connect (all networks)')),
+			E('option', { 'value': 'off', 'selected': profile.ondemand === 'off' ? '' : null }, _('Off (manual toggle only)'))
+		]);
+		const ssidsInput = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'value': profile.custom_ssids || st.home_ssid || '',
+			'placeholder': _('e.g. HomeWiFi, WorkWiFi')
+		});
+		const ssidsRow = E('div', {
+			'class': 'cbi-value',
+			'style': profile.ondemand === 'custom' ? '' : 'display:none'
+		}, [
+			E('label', { 'class': 'cbi-value-title' }, _('Excluded Wi-Fi SSIDs')),
+			E('div', { 'class': 'cbi-value-field' }, [
+				ssidsInput,
+				E('div', { 'class': 'cbi-value-description' }, _('Comma-separated Wi-Fi names where Split On-Demand automatically disconnects.'))
+			])
+		]);
+		odSelect.addEventListener('change', () => {
+			ssidsRow.style.display = (odSelect.value === 'custom') ? '' : 'none';
+		});
+
+		const routerFields = [
+			E('h5', {}, _('General & Access')),
+			E('p', { 'class': 'ikev2-modal-hint' }, _('Applied on the router immediately — no reinstall needed on your device.')),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, _('Note')),
+				E('div', { 'class': 'cbi-value-field' }, [ noteInput ])
+			]),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, _('Allowed tunnel modes')),
+				E('div', { 'class': 'cbi-value-field' }, [
+					modeSelect,
+					E('div', { 'class': 'cbi-value-description' }, _('Restricting a mode blocks it on the server and hides its download button.'))
+				])
+			]),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, _('Static VPN IPv4')),
+				E('div', { 'class': 'cbi-value-field' }, [
+					ip4Input,
+					E('div', { 'class': 'cbi-value-description' }, _('Optional fixed IP for direct P2P/SSH (e.g. 10.10.2.2–10.10.2.9, outside dynamic pool %s).').format(st.pool_v4 || '10.10.2.10-10.10.2.250'))
+				])
+			])
+		];
+
+		if (st.pool_v6) {
+			routerFields.push(E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, _('Static VPN IPv6')),
+				E('div', { 'class': 'cbi-value-field' }, [
+					ip6Input,
+					E('div', { 'class': 'cbi-value-description' }, _('Optional fixed IPv6 outside dynamic pool %s.').format(st.pool_v6))
+				])
+			]));
+		}
+
+		const appleFields = [
+			E('h5', {}, _('Apple Profile & On-Demand')),
+			E('p', { 'class': 'ikev2-modal-hint' }, _('Embedded in exported .mobileconfig files — re-download on your iPhone/Mac after changing these.')),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, _('VPN display name')),
+				E('div', { 'class': 'cbi-value-field' }, [
+					dispInput,
+					E('div', { 'class': 'cbi-value-description' }, _('Shown in iOS/macOS VPN Settings as "<Name> (Split)" / "<Name> (Full)".'))
+				])
+			]),
+			E('div', { 'class': 'cbi-value' }, [
+				E('label', { 'class': 'cbi-value-title' }, _('Split On-Demand')),
+				E('div', { 'class': 'cbi-value-field' }, [ odSelect ])
+			]),
+			ssidsRow
+		];
+
+		const certFields = [
+			E('h5', {}, _('Certificate & Lifecycle')),
+			E('p', { 'class': 'ikev2-modal-hint' }, _('Valid until %s · Serial %s').format(fmtCertDate(profile.expiry), profile.serial || '–')),
+			E('div', { 'class': 'ikev2-actions' }, [
+				E('button', {
+					'class': 'btn cbi-button cbi-button-neutral',
+					'click': () => {
+						ui.hideModal();
+						this.handleReissueClient(profile.name);
+					}
+				}, _('Reissue Certificate')),
+				E('button', {
+					'class': 'btn cbi-button cbi-button-negative',
+					'click': () => {
+						ui.hideModal();
+						this.handleRevoke(profile.name);
+					}
+				}, _('Revoke Profile'))
+			])
+		];
+
+		ui.showModal(_('Edit Profile: %s').format(profile.name), [
+			E('div', { 'class': 'ikev2-modal-group' }, routerFields),
+			E('div', { 'class': 'ikev2-modal-group' }, appleFields),
+			E('div', { 'class': 'ikev2-modal-group' }, certFields),
+			E('div', { 'class': 'ikev2-modal-footer' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Cancel')),
+				E('button', {
+					'class': 'btn cbi-button-action important',
+					'click': ui.createHandlerFn(this, () => {
+						const ip4 = ip4Input.value.trim();
+						const ip6 = ip6Input.value.trim();
+						if (ip4 && !/^(\d{1,3}\.){3}\d{1,3}$/.test(ip4)) {
+							ui.addNotification(null, E('p', {}, _('Invalid IPv4 address: %s').format(ip4)), 'warning');
+							return;
+						}
+						if (ip6 && !/^[0-9a-fA-F:]+$/.test(ip6)) {
+							ui.addNotification(null, E('p', {}, _('Invalid IPv6 address: %s').format(ip6)), 'warning');
+							return;
+						}
+						const args = [
+							'edit', profile.name,
+							'note=' + noteInput.value.trim(),
+							'mode=' + modeSelect.value,
+							'static_ip4=' + ip4,
+							'static_ip6=' + ip6,
+							'display_name=' + dispInput.value.trim(),
+							'ondemand=' + odSelect.value,
+							'custom_ssids=' + (odSelect.value === 'custom' ? ssidsInput.value.trim() : '')
+						];
+						ui.hideModal();
+						return api(args).then(res => {
+							const msg = res.needs_redownload
+								? _('Saved "%s". Re-download the Split/Full .mobileconfig to update On-Demand or display name on Apple devices.').format(profile.name)
+								: (res.applied
+									? _('Saved "%s" and applied to server (reconnect if currently online).').format(profile.name)
+									: _('Saved "%s".').format(profile.name));
+							ui.addNotification(null, E('p', {}, msg), 'info');
+							return this.refresh();
+						}).catch(e => ui.addNotification(null, E('p', {}, e.message), 'danger'));
+					})
+				}, _('Save Changes'))
+			])
+		]);
+	},
+
 	handleReissueServer() {
 		const host = (this.status || {}).hostname || '';
 		ui.showModal(_('Reissue server certificate?'), [
@@ -629,25 +832,36 @@ return view.extend({
 				] : [ E('em', {}, _('External')) ];
 
 				const actions = [];
+				const allowSplit = (p.mode || 'both') !== 'full';
+				const allowFull = (p.mode || 'both') !== 'split';
 				if (p.managed && p.status === 'active') {
-					actions.push(
-						E('button', {
+					if (allowSplit) {
+						actions.push(E('button', {
 							'class': 'btn cbi-button cbi-button-action',
 							'title': _('Download Split On-Demand Apple .mobileconfig'),
 							'disabled': st.hostname ? null : true,
 							'click': ui.createHandlerFn(this, 'handleDownload', p.name, 'split')
-						}, _('Split')),
-						E('button', {
+						}, _('Split')));
+					}
+					if (allowFull) {
+						actions.push(E('button', {
 							'class': 'btn cbi-button cbi-button-neutral',
 							'title': _('Download Full-Tunnel Apple .mobileconfig'),
 							'disabled': st.hostname ? null : true,
 							'click': ui.createHandlerFn(this, 'handleDownload', p.name, 'full')
-						}, _('Full')),
+						}, _('Full')));
+					}
+					actions.push(
 						E('button', {
 							'class': 'btn cbi-button cbi-button-neutral',
 							'title': _('PKCS#12 bundle, passphrase, and setup details for Windows/Android/Linux'),
 							'click': ui.createHandlerFn(this, 'handleOtherOsModal', p)
-						}, _('Other OS'))
+						}, _('Other OS')),
+						E('button', {
+							'class': 'btn cbi-button cbi-button-neutral',
+							'title': _('Edit note, static IP, allowed tunnel modes, On-Demand, or reissue/revoke certificate'),
+							'click': ui.createHandlerFn(this, 'handleEditModal', p)
+						}, _('Edit'))
 					);
 				}
 				if (p.connected) {
@@ -656,24 +870,35 @@ return view.extend({
 						'click': ui.createHandlerFn(this, 'handleDisconnect', p.name)
 					}, _('Disconnect')));
 				}
-				if (p.managed && p.status === 'active') {
-					actions.push(E('button', {
-						'class': 'btn cbi-button cbi-button-negative',
-						'click': ui.createHandlerFn(this, 'handleRevoke', p.name)
-					}, _('Revoke')));
-				}
-				else if (p.managed && p.status === 'revoked') {
+				if (p.managed && p.status === 'revoked') {
 					actions.push(E('button', {
 						'class': 'btn cbi-button cbi-button-negative',
 						'click': ui.createHandlerFn(this, 'handleDelete', p.name)
 					}, _('Delete')));
 				}
 
+				const chips = [];
+				if (p.mode === 'split')
+					chips.push(badge(_('Split only'), 'notice'));
+				else if (p.mode === 'full')
+					chips.push(badge(_('Full only'), 'notice'));
+				if (p.static_ip4)
+					chips.push(badge(p.static_ip4, ''));
+				if (p.static_ip6)
+					chips.push(badge(p.static_ip6, ''));
+				if (p.ondemand === 'off')
+					chips.push(badge(_('Manual'), ''));
+				else if (p.ondemand === 'always')
+					chips.push(badge(_('Always On'), ''));
+				else if (p.ondemand === 'custom')
+					chips.push(badge(_('Custom Wi-Fi'), ''));
+
 				rows.push(E('tr', { 'class': 'tr ' + (idx % 2 ? 'cbi-rowstyle-2' : 'cbi-rowstyle-1') }, [
 					E('td', { 'class': 'td', 'data-title': _('Device') }, [
 						E('span', { 'class': 'ikev2-name' }, p.name),
 						!p.managed ? badge(_('external'), 'notice') : '',
-						p.note ? E('span', { 'class': 'ikev2-meta' }, p.note) : ''
+						p.note ? E('span', { 'class': 'ikev2-meta' }, p.note) : '',
+						chips.length ? E('div', { 'class': 'ikev2-chips' }, chips) : ''
 					]),
 					E('td', { 'class': 'td', 'data-title': _('Status') }, statusNodes),
 					E('td', { 'class': 'td', 'data-title': _('Activity & Traffic') }, activityNodes),

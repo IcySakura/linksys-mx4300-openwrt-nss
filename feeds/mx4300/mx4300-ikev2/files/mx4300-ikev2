@@ -41,6 +41,84 @@ validate_name() {
 	[ "${#1}" -le 32 ] || die "Profile name too long (max 32 characters)"
 }
 
+validate_ip4() {
+	local ip="$1"
+	[ -n "$ip" ] || return 0
+	printf '%s\n' "$ip" | awk -F. '
+		NF != 4 { exit 1 }
+		{
+			for (i = 1; i <= 4; i++) {
+				if ($i !~ /^[0-9]+$/ || $i + 0 < 0 || $i + 0 > 255) exit 1
+			}
+		}
+	' || die "Invalid IPv4 address: $ip"
+}
+
+validate_ip6() {
+	local ip="$1"
+	[ -n "$ip" ] || return 0
+	case "$ip" in
+		*:*) ;;
+		*) die "Invalid IPv6 address: $ip" ;;
+	esac
+	case "$ip" in
+		*[!0-9A-Fa-f:]*) die "Invalid IPv6 address: $ip" ;;
+	esac
+}
+
+sanitize_line() {
+	printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/^ *//; s/ *$//'
+}
+
+read_meta() {
+	local mf="$1"
+	m_created=0
+	m_serial=""
+	m_status="active"
+	m_revoked_at=0
+	m_note=""
+	m_mode="both"
+	m_static_ip4=""
+	m_static_ip6=""
+	m_ondemand="default"
+	m_custom_ssids=""
+	m_display_name=""
+	[ -f "$mf" ] || return 0
+	while IFS='=' read -r k v; do
+		case "$k" in
+			created) m_created="${v:-0}" ;;
+			serial) m_serial="$v" ;;
+			status) m_status="${v:-active}" ;;
+			revoked_at) m_revoked_at="${v:-0}" ;;
+			note) m_note="$v" ;;
+			mode) m_mode="${v:-both}" ;;
+			static_ip4) m_static_ip4="$v" ;;
+			static_ip6) m_static_ip6="$v" ;;
+			ondemand) m_ondemand="${v:-default}" ;;
+			custom_ssids) m_custom_ssids="$v" ;;
+			display_name) m_display_name="$v" ;;
+		esac
+	done < "$mf"
+}
+
+write_meta() {
+	local mf="$1"
+	cat > "$mf.tmp.$$" <<EOF
+created=${m_created:-0}
+serial=$m_serial
+status=${m_status:-active}
+revoked_at=${m_revoked_at:-0}
+note=$m_note
+mode=${m_mode:-both}
+static_ip4=$m_static_ip4
+static_ip6=$m_static_ip6
+ondemand=${m_ondemand:-default}
+custom_ssids=$m_custom_ssids
+display_name=$m_display_name
+EOF
+	mv "$mf.tmp.$$" "$mf"
+}
+
 json_str() {
 	printf '%s' "$1" | awk '
 		BEGIN { ORS=""; printf "\"" }
@@ -423,17 +501,10 @@ cmd_revoke() {
 	fi
 
 	if [ -f "$cdir/meta" ]; then
-		local created serial note
-		created=$(awk -F= '$1=="created"{print $2}' "$cdir/meta")
-		serial=$(awk -F= '$1=="serial"{print $2}' "$cdir/meta")
-		note=$(awk -F= '$1=="note"{sub(/^note=/,""); print}' "$cdir/meta")
-		cat > "$cdir/meta" <<EOF
-created=${created:-0}
-serial=$serial
-status=revoked
-revoked_at=$(date +%s)
-note=$note
-EOF
+		read_meta "$cdir/meta"
+		m_status="revoked"
+		m_revoked_at=$(date +%s)
+		write_meta "$cdir/meta"
 	fi
 
 	if pidof charon >/dev/null 2>&1; then
@@ -441,6 +512,164 @@ EOF
 		terminate_profile_sas "$name"
 	fi
 	printf '{"ok":true}\n'
+}
+
+cmd_edit() {
+	local name="${1:-}"
+	shift || true
+	validate_name "$name"
+	local cdir="$CLIENTS_DIR/$name"
+	[ -d "$cdir" ] || die "Profile '$name' not found"
+
+	read_meta "$cdir/meta"
+	[ "$m_status" = "active" ] || die "Cannot edit a revoked profile"
+
+	local old_mode="$m_mode" old_ip4="$m_static_ip4" old_ip6="$m_static_ip6"
+	local old_od="$m_ondemand" old_ssids="$m_custom_ssids" old_disp="$m_display_name"
+	local arg k v
+
+	for arg in "$@"; do
+		k="${arg%%=*}"
+		v="${arg#*=}"
+		case "$k" in
+			note)
+				m_note=$(sanitize_line "$v" | cut -c 1-80)
+				;;
+			mode)
+				case "$v" in
+					both|split|full) m_mode="$v" ;;
+					*) die "Invalid tunnel mode: $v" ;;
+				esac
+				;;
+			static_ip4)
+				v=$(sanitize_line "$v")
+				validate_ip4 "$v"
+				m_static_ip4="$v"
+				;;
+			static_ip6)
+				v=$(sanitize_line "$v")
+				validate_ip6 "$v"
+				m_static_ip6="$v"
+				;;
+			ondemand)
+				case "$v" in
+					default|always|off|custom) m_ondemand="$v" ;;
+					*) die "Invalid On-Demand mode: $v" ;;
+				esac
+				;;
+			custom_ssids)
+				m_custom_ssids=$(sanitize_line "$v" | cut -c 1-200)
+				;;
+			display_name)
+				m_display_name=$(sanitize_line "$v" | cut -c 1-48)
+				;;
+			*)
+				die "Unknown profile field: $k"
+				;;
+		esac
+	done
+
+	write_meta "$cdir/meta"
+
+	local srv_changed=false apple_changed=false
+	if [ "$m_mode" != "$old_mode" ] || [ "$m_static_ip4" != "$old_ip4" ] || [ "$m_static_ip6" != "$old_ip6" ]; then
+		srv_changed=true
+	fi
+	if [ "$m_ondemand" != "$old_od" ] || [ "$m_custom_ssids" != "$old_ssids" ] || [ "$m_display_name" != "$old_disp" ]; then
+		apple_changed=true
+	fi
+
+	if [ "$srv_changed" = "true" ] && [ "$(uci_get enabled 0)" = "1" ]; then
+		cmd_apply
+		if [ "$m_mode" != "$old_mode" ]; then
+			terminate_profile_sas "$name"
+		fi
+	fi
+
+	printf '{"ok":true,"applied":%s,"needs_redownload":%s}\n' "$srv_changed" "$apple_changed"
+}
+
+cmd_reissue() {
+	local name="${1:-}"
+	validate_name "$name"
+	[ -f "$CA_DIR/ca-key.pem" ] && [ -f "$CA_DIR/ca-cert.pem" ] || die "CA is not initialized"
+	local cdir="$CLIENTS_DIR/$name"
+	[ -d "$cdir" ] || die "Profile '$name' not found"
+
+	read_meta "$cdir/meta"
+
+	if [ -f "$cdir/cert.pem" ]; then
+		write_ca_conf "$(uci_get ca_cn 'Home VPN CA')"
+		openssl ca -config "$CA_DIR/openssl-ca.cnf" -revoke "$cdir/cert.pem" >/dev/null 2>&1 || true
+		refresh_crl
+	fi
+
+	local days ext_file csr_file pass serial
+	days=$(uci_get cert_days 3650)
+	write_ca_conf "$(uci_get ca_cn 'Home VPN CA')"
+
+	ext_file="/tmp/mx4300-ikev2-re-ext.$$"
+	csr_file="/tmp/mx4300-ikev2-re-csr.$$"
+	trap 'rm -f "$ext_file" "$csr_file"' EXIT
+
+	cat > "$ext_file" <<EOF
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = clientAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+subjectAltName = email:${name}@vpn.home,email:${name}@full.vpn.home,DNS:${name}.vpn.home
+EOF
+
+	openssl ecparam -name prime256v1 -genkey -noout -out "$cdir/key.pem.tmp" 2>/dev/null \
+		|| die "Failed to generate new client key"
+	chmod 600 "$cdir/key.pem.tmp"
+
+	openssl req -new -key "$cdir/key.pem.tmp" -subj "/CN=$name" -out "$csr_file" 2>/dev/null \
+		|| { rm -f "$cdir/key.pem.tmp"; die "Failed to generate client CSR"; }
+
+	openssl ca -batch -config "$CA_DIR/openssl-ca.cnf" \
+		-days "$days" -in "$csr_file" -out "$cdir/cert.pem.tmp" \
+		-extfile "$ext_file" -notext >/dev/null 2>&1 \
+		|| { rm -f "$cdir/key.pem.tmp" "$cdir/cert.pem.tmp"; die "Failed to sign new client certificate"; }
+
+	pass=$(openssl rand -base64 30 2>/dev/null | tr -dc 'A-Za-z0-9' | cut -c 1-20)
+	[ "${#pass}" -ge 12 ] || { rm -f "$cdir/key.pem.tmp" "$cdir/cert.pem.tmp"; die "Failed to generate passphrase"; }
+	printf '%s\n' "$pass" > "$cdir/p12.pass.tmp"
+	chmod 600 "$cdir/p12.pass.tmp"
+
+	openssl pkcs12 -export \
+		-inkey "$cdir/key.pem.tmp" \
+		-in "$cdir/cert.pem.tmp" \
+		-certfile "$CA_DIR/ca-cert.pem" \
+		-name "$name" \
+		-certpbe AES-256-CBC -keypbe AES-256-CBC -macalg SHA256 \
+		-passout "file:$cdir/p12.pass.tmp" \
+		-out "$cdir/client.p12.tmp" 2>/dev/null \
+		|| { rm -f "$cdir/key.pem.tmp" "$cdir/cert.pem.tmp" "$cdir/p12.pass.tmp" "$cdir/client.p12.tmp"; die "Failed to create PKCS#12 bundle"; }
+
+	mv "$cdir/key.pem.tmp" "$cdir/key.pem"
+	mv "$cdir/cert.pem.tmp" "$cdir/cert.pem"
+	mv "$cdir/p12.pass.tmp" "$cdir/p12.pass"
+	mv "$cdir/client.p12.tmp" "$cdir/client.p12"
+	chmod 600 "$cdir/key.pem" "$cdir/p12.pass" "$cdir/client.p12"
+	chmod 644 "$cdir/cert.pem"
+
+	serial=$(openssl x509 -in "$cdir/cert.pem" -noout -serial 2>/dev/null | sed 's/^serial=//')
+	m_created=$(date +%s)
+	m_serial="$serial"
+	m_status="active"
+	m_revoked_at=0
+	write_meta "$cdir/meta"
+
+	rm -f "$ext_file" "$csr_file"
+	trap - EXIT
+
+	if pidof charon >/dev/null 2>&1; then
+		swanctl --load-creds >/dev/null 2>&1 || true
+		terminate_profile_sas "$name"
+	fi
+	printf '{"ok":true,"name":%s,"serial":%s}\n' "$(json_str "$name")" "$(json_str "$serial")"
 }
 
 cmd_delete() {
@@ -489,6 +718,15 @@ cmd_export() {
 			cat "$cdir/p12.pass"
 			;;
 		split|full)
+			read_meta "$cdir/meta"
+			[ "$m_status" = "active" ] || die "Profile '$target' is revoked"
+			if [ "$kind" = "split" ] && [ "$m_mode" = "full" ]; then
+				die "Split tunnel is disabled for profile '$target'"
+			fi
+			if [ "$kind" = "full" ] && [ "$m_mode" = "split" ]; then
+				die "Full tunnel is disabled for profile '$target'"
+			fi
+
 			local hostname home_ssid ca_cn ca_file
 			hostname=$(uci_get hostname)
 			[ -n "$hostname" ] || die "Configure the server hostname before exporting a profile"
@@ -510,19 +748,19 @@ cmd_export() {
 			uuid_p12=$(gen_uuid)
 			uuid_vpn=$(gen_uuid)
 
-			local x_host x_name x_ca x_pass x_ssid disp_name local_id id_suffix
+			local x_host x_name x_ca x_pass x_base disp_name local_id id_suffix
 			x_host=$(xml_escape "$hostname")
 			x_name=$(xml_escape "$target")
 			x_ca=$(xml_escape "$ca_cn")
 			x_pass=$(xml_escape "$pass")
-			x_ssid=$(xml_escape "$home_ssid")
+			x_base=$(xml_escape "${m_display_name:-Home VPN}")
 
 			if [ "$kind" = "split" ]; then
-				disp_name="Home VPN (Split)"
+				disp_name="$x_base (Split)"
 				local_id="${x_name}@vpn.home"
 				id_suffix="split"
 			else
-				disp_name="Home VPN (Full)"
+				disp_name="$x_base (Full)"
 				local_id="${x_name}@full.vpn.home"
 				id_suffix="full"
 			fi
@@ -626,14 +864,20 @@ $p12_b64
                 <key>RemoteIdentifier</key>
                 <string>$x_host</string>
 EOF
-			if [ "$kind" = "split" ]; then
+			if [ "$kind" = "split" ] && [ "$m_ondemand" != "off" ]; then
 				cat <<EOF
                 <key>OnDemandEnabled</key>
                 <integer>1</integer>
                 <key>OnDemandRules</key>
                 <array>
 EOF
-				if [ -n "$x_ssid" ]; then
+				local excl_ssids=""
+				case "$m_ondemand" in
+					always) excl_ssids="" ;;
+					custom) excl_ssids="$m_custom_ssids" ;;
+					*) excl_ssids="$home_ssid" ;;
+				esac
+				if [ -n "$excl_ssids" ]; then
 					cat <<EOF
                     <dict>
                         <key>Action</key>
@@ -642,7 +886,16 @@ EOF
                         <string>WiFi</string>
                         <key>SSIDMatch</key>
                         <array>
-                            <string>$x_ssid</string>
+EOF
+					local old_ifs="$IFS" s_item
+					IFS=','
+					for s_item in $excl_ssids; do
+						s_item=$(sanitize_line "$s_item")
+						[ -n "$s_item" ] || continue
+						printf '                            <string>%s</string>\n' "$(xml_escape "$s_item")"
+					done
+					IFS="$old_ifs"
+					cat <<EOF
                         </array>
                     </dict>
 EOF
@@ -887,10 +1140,16 @@ cmd_apply() {
 		uci -q delete firewall.vpn_wan && fw_changed=1 || true
 	fi
 
-	if [ "$allow_iot" = "1" ] && uci show firewall 2>/dev/null | grep -q "\.name='iot'"; then
+	local iot_zone=""
+	if uci show firewall 2>/dev/null | grep -q "\.name='iot'"; then
+		iot_zone="iot"
+	elif uci show firewall 2>/dev/null | grep -q "\.name='lan_iot'"; then
+		iot_zone="lan_iot"
+	fi
+	if [ "$allow_iot" = "1" ] && [ -n "$iot_zone" ]; then
 		uci_set_if_changed firewall.vpn_iot forwarding && fw_changed=1
 		uci_set_if_changed firewall.vpn_iot.src vpn && fw_changed=1
-		uci_set_if_changed firewall.vpn_iot.dest iot && fw_changed=1
+		uci_set_if_changed firewall.vpn_iot.dest "$iot_zone" && fw_changed=1
 	else
 		uci -q delete firewall.vpn_iot && fw_changed=1 || true
 	fi
@@ -925,11 +1184,173 @@ cmd_apply() {
 $MANAGED_MARKER - edit via LuCI (VPN -> IKEv2 Manager) or /etc/config/mx4300-ikev2
 
 connections {
+EOF
+
+	# Per-client overrides (static IPs or mode restrictions) precede wildcards.
+	local extra_pools="" cdir cname c_pools
+	if [ -d "$CLIENTS_DIR" ]; then
+		for cdir in "$CLIENTS_DIR"/*; do
+			[ -d "$cdir" ] || continue
+			cname=$(basename "$cdir")
+			read_meta "$cdir/meta"
+			[ "$m_status" = "active" ] || continue
+			if [ "$m_mode" = "both" ] && [ -z "$m_static_ip4" ] && [ -z "$m_static_ip6" ]; then
+				continue
+			fi
+
+			c_pools="vpn-v4"
+			if [ -n "$m_static_ip4" ]; then
+				c_pools="pool-${cname}-v4"
+				extra_pools="${extra_pools}
+    pool-${cname}-v4 {
+        addrs = ${m_static_ip4}
+        dns = ${dns_v4}
+    }"
+			fi
+			if [ -n "$m_static_ip6" ]; then
+				c_pools="${c_pools}, pool-${cname}-v6"
+				extra_pools="${extra_pools}
+    pool-${cname}-v6 {
+        addrs = ${m_static_ip6}
+${dns_v6:+        dns = ${dns_v6}}
+    }"
+			elif [ -n "$pool_v6" ]; then
+				c_pools="${c_pools}, vpn-v6"
+			fi
+
+			if [ "$m_mode" = "full" ]; then
+				cat >> "$CONF_FILE" <<EOF
+    client-${cname}-split-deny {
+        version = 2
+        proposals = $ike_props
+        local {
+            auth = pubkey
+            certs = server-cert.pem
+            id = $hostname
+        }
+        remote {
+            auth = pubkey
+            id = ${cname}@vpn.home
+            cacerts = home-ca.pem
+            revocation = relaxed
+        }
+        children {
+        }
+    }
+EOF
+			else
+				cat >> "$CONF_FILE" <<EOF
+    client-${cname}-split {
+        version = 2
+        proposals = $ike_props
+        encap = yes
+        mobike = yes
+        fragmentation = yes
+        send_certreq = yes
+        send_cert = always
+        dpd_delay = $dpd_delay
+        rekey_time = $rekey_ike
+        unique = replace
+        if_id_in = $if_id
+        if_id_out = $if_id
+        pools = $c_pools
+
+        local {
+            auth = pubkey
+            certs = server-cert.pem
+            id = $hostname
+        }
+        remote {
+            auth = pubkey
+            id = ${cname}@vpn.home
+            cacerts = home-ca.pem
+            revocation = relaxed
+        }
+        children {
+            home-split {
+                local_ts = $split_subnets
+                esp_proposals = $esp_props
+                rekey_time = $rekey_child
+                dpd_action = clear
+                updown = $UPDOWN_SCRIPT
+            }
+        }
+    }
+EOF
+			fi
+
+			if [ "$m_mode" = "split" ]; then
+				cat >> "$CONF_FILE" <<EOF
+    client-${cname}-full-deny {
+        version = 2
+        proposals = $ike_props
+        local {
+            auth = pubkey
+            certs = server-cert.pem
+            id = $hostname
+        }
+        remote {
+            auth = pubkey
+            id = ${cname}@full.vpn.home
+            cacerts = home-ca.pem
+            revocation = relaxed
+        }
+        children {
+        }
+    }
+EOF
+			else
+				cat >> "$CONF_FILE" <<EOF
+    client-${cname}-full {
+        version = 2
+        proposals = $ike_props
+        encap = yes
+        mobike = yes
+        fragmentation = yes
+        send_certreq = yes
+        send_cert = always
+        dpd_delay = $dpd_delay
+        rekey_time = $rekey_ike
+        unique = replace
+        if_id_in = $if_id
+        if_id_out = $if_id
+        pools = $c_pools
+
+        local {
+            auth = pubkey
+            certs = server-cert.pem
+            id = $hostname
+        }
+        remote {
+            auth = pubkey
+            id = ${cname}@full.vpn.home
+            cacerts = home-ca.pem
+            revocation = relaxed
+        }
+        children {
+            home-full {
+                local_ts = $full_ts
+                esp_proposals = $esp_props
+                rekey_time = $rekey_child
+                dpd_action = clear
+                updown = $UPDOWN_SCRIPT
+            }
+        }
+    }
+EOF
+			fi
+		done
+	fi
+
+	cat >> "$CONF_FILE" <<EOF
     home-split {
         version = 2
         proposals = $ike_props
         encap = yes
         mobike = yes
+        fragmentation = yes
+        send_certreq = yes
+        send_cert = always
         dpd_delay = $dpd_delay
         rekey_time = $rekey_ike
         unique = replace
@@ -964,6 +1385,9 @@ connections {
         proposals = $ike_props
         encap = yes
         mobike = yes
+        fragmentation = yes
+        send_certreq = yes
+        send_cert = always
         dpd_delay = $dpd_delay
         rekey_time = $rekey_ike
         unique = replace
@@ -1007,6 +1431,9 @@ EOF
 ${dns_v6:+        dns = $dns_v6}
     }
 EOF
+	fi
+	if [ -n "$extra_pools" ]; then
+		printf '%s\n' "$extra_pools" >> "$CONF_FILE"
 	fi
 	cat >> "$CONF_FILE" <<EOF
 }
@@ -1190,23 +1617,24 @@ cmd_status() {
 		if [ "$hw_active" = "true" ]; then
 			if [ -r "$CORE1_DBG/crypto" ]; then
 				eval "$(awk '
-					/^state:/ { printf "c_state=%s\n", $2 }
-					/^sessions:/ { printf "c_sess=%d\n", $2+0 }
-					/^rx_pkts:/ { printf "c_rx=%d\n", $2+0 }
-					/^tx_pkts:/ { printf "c_tx=%d\n", $2+0 }
-					/^drops:/ { printf "c_drop=%d\n", $2+0 }
+					/^ready:/ { printf "c_state=%s\n", ($2 == "1" ? "ready" : "not-ready") }
+					/^contexts:/ { printf "c_sess=%d\n", $2+0 }
+					/^rx:/ { printf "c_rx=%d\n", $2+0 }
+					/^tx:/ { printf "c_tx=%d\n", $2+0 }
+					/^fail:/ { printf "c_drop=%d\n", ($3+0)+($5+0) }
 				' "$CORE1_DBG/crypto" 2>/dev/null)"
 			fi
 			if [ -r "$CORE1_DBG/ipsec" ]; then
 				eval "$(awk '
-					/^state:/ { printf "i_state=%s\n", $2 }
-					/^sa_active:/ { printf "i_sas=%d\n", $2+0 }
-					/^rx_pkts:/ { printf "i_rx_p=%d\n", $2+0 }
-					/^tx_pkts:/ { printf "i_tx_p=%d\n", $2+0 }
-					/^rx_bytes:/ { printf "i_rx_b=%d\n", $2+0 }
-					/^tx_bytes:/ { printf "i_tx_b=%d\n", $2+0 }
-					/^except:/ { printf "i_exc=%d\n", $2+0 }
-					/^drop:/ { printf "i_drop=%d\n", $2+0 }
+					/^enabled:/ { printf "i_state=%s\n", ($4 == "1" ? "ready" : "not-ready") }
+					/^fw_inner_tx:/ {
+						printf "i_tx_p=%d\ni_tx_b=%d\ni_rx_p=%d\ni_rx_b=%d\n", $2+0, $4+0, $7+0, $9+0
+					}
+					/^fw_stats:/ {
+						printf "i_exc=%d\ni_drop=%d\n", $3+0, $5+0
+					}
+					/spi 0x/ { sas++ }
+					END { printf "i_sas=%d\n", sas+0 }
 				' "$CORE1_DBG/ipsec" 2>/dev/null)"
 			fi
 		fi
@@ -1234,7 +1662,7 @@ cmd_status() {
 	if [ -s "$sas_tmp" ]; then
 		cut -f4 "$sas_tmp" >> "$names_tmp"
 	fi
-	sort -u "$names_tmp" -o "$names_tmp" 2>/dev/null || true
+	sort -u "$names_tmp" > "$names_tmp.sorted" 2>/dev/null && mv "$names_tmp.sorted" "$names_tmp" || true
 
 	local active_sas_count=0 total_live_rx=0 total_live_tx=0 total_hist_rx=0 total_hist_tx=0
 	if [ -s "$sas_tmp" ]; then
@@ -1247,6 +1675,8 @@ cmd_status() {
 	printf '"hostname":%s,' "$(json_str "$hostname")"
 	printf '"ca_cn":%s,' "$(json_str "$ca_cn")"
 	printf '"home_ssid":%s,' "$(json_str "$home_ssid")"
+	printf '"pool_v4":%s,' "$(json_str "$(uci_get pool_v4 '10.10.2.10-10.10.2.250')")"
+	printf '"pool_v6":%s,' "$(json_str "$(uci_get pool_v6 '')")"
 	printf '"detected_split_subnets":%s,' "$(json_str "$det_split")"
 	printf '"client_to_client":%s,' "$([ "$client_to_client" = "1" ] && echo true || echo false)"
 	printf '"mtu":%s,' "${mtu:-1360}"
@@ -1268,20 +1698,21 @@ cmd_status() {
 		[ -n "$name" ] || continue
 		local cdir="$CLIENTS_DIR/$name"
 		local managed=false status="external" created=0 serial="" revoked_at=0 note="" expiry=""
+		local mode="both" static_ip4="" static_ip6="" ondemand="default" custom_ssids="" display_name=""
 		if [ -d "$cdir" ]; then
 			managed=true
-			status="active"
-			if [ -f "$cdir/meta" ]; then
-				while IFS='=' read -r k v; do
-					case "$k" in
-						created) created="${v:-0}" ;;
-						serial) serial="$v" ;;
-						status) status="${v:-active}" ;;
-						revoked_at) revoked_at="${v:-0}" ;;
-						note) note="$v" ;;
-					esac
-				done < "$cdir/meta"
-			fi
+			read_meta "$cdir/meta"
+			created="$m_created"
+			serial="$m_serial"
+			status="$m_status"
+			revoked_at="$m_revoked_at"
+			note="$m_note"
+			mode="$m_mode"
+			static_ip4="$m_static_ip4"
+			static_ip6="$m_static_ip6"
+			ondemand="$m_ondemand"
+			custom_ssids="$m_custom_ssids"
+			display_name="$m_display_name"
 			[ -f "$cdir/cert.pem" ] && expiry=$(cert_expiry "$cdir/cert.pem")
 		fi
 
@@ -1333,6 +1764,12 @@ cmd_status() {
 		printf '"serial":%s,' "$(json_str "$serial")"
 		printf '"expiry":%s,' "$(json_str "$expiry")"
 		printf '"note":%s,' "$(json_str "$note")"
+		printf '"mode":%s,' "$(json_str "$mode")"
+		printf '"static_ip4":%s,' "$(json_str "$static_ip4")"
+		printf '"static_ip6":%s,' "$(json_str "$static_ip6")"
+		printf '"ondemand":%s,' "$(json_str "$ondemand")"
+		printf '"custom_ssids":%s,' "$(json_str "$custom_ssids")"
+		printf '"display_name":%s,' "$(json_str "$display_name")"
 		printf '"connected":%s,' "$connected"
 		printf '"active_mode":%s,' "$(json_str "$live_modes")"
 		printf '"vips":%s,' "$(json_str "$live_vips")"
@@ -1400,6 +1837,14 @@ case "${1:-}" in
 	issue)
 		shift
 		cmd_issue "${1:-}" "${2:-}"
+		;;
+	edit)
+		shift
+		cmd_edit "$@"
+		;;
+	reissue)
+		shift
+		cmd_reissue "${1:-}"
 		;;
 	revoke)
 		shift
