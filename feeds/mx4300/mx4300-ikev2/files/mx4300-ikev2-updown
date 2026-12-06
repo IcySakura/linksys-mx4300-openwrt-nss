@@ -114,17 +114,23 @@ else
 	tx=0
 	dur=0
 	if [ "$merged" -eq 0 ]; then
-		# Try to read live bytes cached by status or still visible in swanctl.
+		# Try to read live bytes cached by status or directly from kernel XFRM
+		# (NEVER call swanctl/vici inside updown: charon holds the IKE_SA lock
+		# while running updown, so vici calls deadlock charon).
 		if [ -f "$LIVE_DIR/$PROFILE.$MODE.bytes" ]; then
 			IFS=' ' read -r rx tx < "$LIVE_DIR/$PROFILE.$MODE.bytes" 2>/dev/null
 			rm -f "$LIVE_DIR/$PROFILE.$MODE.bytes"
 		fi
-		if [ "${rx:-0}" -eq 0 ] && [ "${tx:-0}" -eq 0 ] && command -v swanctl >/dev/null 2>&1; then
-			sa_bytes=$(swanctl --list-sas 2>/dev/null | awk -v id="$RAW_ID" -v sq="'" '
-				/^[^ ]/ { hit=0 }
-				/remote / { if (index($0, sq id sq) > 0) hit=1 }
-				hit && /^    in / { gsub(/,/, "", $3); rx += $3 }
-				hit && /^    out / { gsub(/,/, "", $3); tx += $3 }
+		if [ "${rx:-0}" -eq 0 ] && [ "${tx:-0}" -eq 0 ] && [ -n "${PLUTO_REQID:-}" ] && command -v ip >/dev/null 2>&1; then
+			sa_bytes=$(ip -s xfrm state list reqid "$PLUTO_REQID" 2>/dev/null | awk -v peer="$REMOTE_IP" '
+				/^src / { dir = ($2 == peer) ? "rx" : "tx" }
+				/lifetime current:/ {
+					if (match($0, /[0-9]+\(bytes\)/)) {
+						b = substr($0, RSTART, RLENGTH - 7) + 0
+						if (dir == "rx") rx += b
+						else tx += b
+					}
+				}
 				END { printf "%d %d\n", rx+0, tx+0 }
 			')
 			IFS=' ' read -r rx tx <<EOF
