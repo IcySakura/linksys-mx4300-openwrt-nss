@@ -672,6 +672,72 @@ EOF
 	printf '{"ok":true,"name":%s,"serial":%s}\n' "$(json_str "$name")" "$(json_str "$serial")"
 }
 
+cmd_rename() {
+	local old_name="${1:-}"
+	local new_name="${2:-}"
+	validate_name "$old_name"
+	validate_name "$new_name"
+	[ "$old_name" != "$new_name" ] || die "New device name must differ from current name"
+	[ -f "$CA_DIR/ca-key.pem" ] && [ -f "$CA_DIR/ca-cert.pem" ] || die "CA is not initialized"
+
+	local old_dir="$CLIENTS_DIR/$old_name"
+	local new_dir="$CLIENTS_DIR/$new_name"
+	[ -d "$old_dir" ] || die "Profile '$old_name' not found"
+	if [ -d "$new_dir" ]; then
+		local existing_st=""
+		[ -f "$new_dir/meta" ] && existing_st=$(awk -F= '$1=="status"{print $2}' "$new_dir/meta")
+		[ "$existing_st" != "active" ] || die "Profile '$new_name' already exists"
+		rm -rf "$new_dir"
+	fi
+
+	read_meta "$old_dir/meta"
+	[ "$m_status" = "active" ] || die "Cannot rename a revoked profile"
+	local saved_note="$m_note" saved_mode="$m_mode" saved_ip4="$m_static_ip4"
+	local saved_ip6="$m_static_ip6" saved_od="$m_ondemand" saved_ssids="$m_custom_ssids"
+	local saved_disp="$m_display_name"
+
+	# Issue new profile first so failure leaves old profile intact.
+	cmd_issue "$new_name" "$saved_note" >/dev/null
+
+	# Carry over all custom profile settings.
+	read_meta "$new_dir/meta"
+	m_note="$saved_note"
+	m_mode="$saved_mode"
+	m_static_ip4="$saved_ip4"
+	m_static_ip6="$saved_ip6"
+	m_ondemand="$saved_od"
+	m_custom_ssids="$saved_ssids"
+	m_display_name="$saved_disp"
+	write_meta "$new_dir/meta"
+
+	# Revoke old cert, disconnect old SAs, and migrate stats & history.
+	if [ -f "$old_dir/cert.pem" ]; then
+		write_ca_conf "$(uci_get ca_cn 'Home VPN CA')"
+		openssl ca -config "$CA_DIR/openssl-ca.cnf" -revoke "$old_dir/cert.pem" >/dev/null 2>&1 || true
+		refresh_crl
+	fi
+	terminate_profile_sas "$old_name"
+	rm -rf "$old_dir"
+
+	if [ -f "$STATS_DIR/$old_name.stat" ]; then
+		mv "$STATS_DIR/$old_name.stat" "$STATS_DIR/$new_name.stat"
+	fi
+	if [ -f "$HISTORY_FILE" ] && [ -s "$HISTORY_FILE" ]; then
+		awk -F'\t' -v OFS='\t' -v o="$old_name" -v n="$new_name" \
+			'{ if ($3 == o) $3 = n; print }' "$HISTORY_FILE" > "$HISTORY_FILE.tmp.$$" \
+			&& mv "$HISTORY_FILE.tmp.$$" "$HISTORY_FILE"
+	fi
+
+	if [ "$(uci_get enabled 0)" = "1" ]; then
+		cmd_apply
+	elif pidof charon >/dev/null 2>&1; then
+		swanctl --load-creds >/dev/null 2>&1 || true
+	fi
+
+	printf '{"ok":true,"old_name":%s,"new_name":%s,"serial":%s}\n' \
+		"$(json_str "$old_name")" "$(json_str "$new_name")" "$(json_str "$m_serial")"
+}
+
 cmd_delete() {
 	local name="${1:-}"
 	local cdir st=""
@@ -748,7 +814,13 @@ cmd_export() {
 			uuid_p12=$(gen_uuid)
 			uuid_vpn=$(gen_uuid)
 
-			local x_host x_name x_ca x_pass x_base disp_name local_id id_suffix
+			local x_host x_name x_ca x_pass x_base disp_name local_id id_suffix pqc_mode child_enc
+			pqc_mode=$(uci_get pqc_mode 'off')
+			if [ "$pqc_mode" = "hybrid" ] || [ "$pqc_mode" = "strict" ]; then
+				child_enc="AES-256-GCM"
+			else
+				child_enc="AES-128-GCM"
+			fi
 			x_host=$(xml_escape "$hostname")
 			x_name=$(xml_escape "$target")
 			x_ca=$(xml_escape "$ca_cn")
@@ -826,11 +898,21 @@ $p12_b64
                     <key>DiffieHellmanGroup</key>
                     <integer>19</integer>
                     <key>EncryptionAlgorithm</key>
-                    <string>AES-128-GCM</string>
+                    <string>$child_enc</string>
                     <key>IntegrityAlgorithm</key>
                     <string>SHA2-256</string>
                     <key>LifeTimeInMinutes</key>
                     <integer>480</integer>
+EOF
+			if [ "$pqc_mode" = "hybrid" ] || [ "$pqc_mode" = "strict" ]; then
+				cat <<EOF
+                    <key>PostQuantumKeyExchangeMethods</key>
+                    <array>
+                        <integer>36</integer>
+                    </array>
+EOF
+			fi
+			cat <<EOF
                 </dict>
                 <key>DeadPeerDetectionRate</key>
                 <string>Medium</string>
@@ -854,7 +936,30 @@ $p12_b64
                     <string>SHA2-256</string>
                     <key>LifeTimeInMinutes</key>
                     <integer>1440</integer>
+EOF
+			if [ "$pqc_mode" = "hybrid" ] || [ "$pqc_mode" = "strict" ]; then
+				cat <<EOF
+                    <key>PostQuantumKeyExchangeMethods</key>
+                    <array>
+                        <integer>36</integer>
+                    </array>
+EOF
+			fi
+			cat <<EOF
                 </dict>
+EOF
+			if [ "$pqc_mode" = "hybrid" ]; then
+				cat <<EOF
+                <key>AllowPostQuantumKeyExchangeFallback</key>
+                <integer>1</integer>
+EOF
+			elif [ "$pqc_mode" = "strict" ]; then
+				cat <<EOF
+                <key>AllowPostQuantumKeyExchangeFallback</key>
+                <integer>0</integer>
+EOF
+			fi
+			cat <<EOF
                 <key>LocalIdentifier</key>
                 <string>$local_id</string>
                 <key>PayloadCertificateUUID</key>
@@ -989,6 +1094,35 @@ cmd_hw_offload() {
 	printf '{"ok":true,"hw_active":%s}\n' "$([ "$val" = "1" ] && echo true || echo false)"
 }
 
+prune_history() {
+	[ -f "$HISTORY_FILE" ] || return 0
+	local max_days max_kb now cutoff max_bytes cur_bytes
+	max_days=$(uci_get history_max_days 90)
+	max_kb=$(uci_get history_max_kb 512)
+	case "$max_days" in *[!0-9]*|"") max_days=90 ;; esac
+	case "$max_kb" in *[!0-9]*|"") max_kb=512 ;; esac
+
+	if [ "$max_days" -gt 0 ]; then
+		now=$(date +%s)
+		cutoff=$((now - max_days * 86400))
+		awk -F'\t' -v c="$cutoff" '($1 + 0) >= c' "$HISTORY_FILE" > "$HISTORY_FILE.tmp.$$" \
+			&& mv "$HISTORY_FILE.tmp.$$" "$HISTORY_FILE"
+	fi
+	if [ "$max_kb" -gt 0 ]; then
+		max_bytes=$((max_kb * 1024))
+		cur_bytes=$(wc -c < "$HISTORY_FILE" 2>/dev/null || echo 0)
+		if [ "$cur_bytes" -gt "$max_bytes" ]; then
+			tail -c "$max_bytes" "$HISTORY_FILE" | tail -n +2 > "$HISTORY_FILE.tmp.$$" \
+				&& mv "$HISTORY_FILE.tmp.$$" "$HISTORY_FILE"
+		fi
+	fi
+}
+
+cmd_prune_history() {
+	prune_history
+	printf '{"ok":true}\n'
+}
+
 cmd_clear_history() {
 	mkdir -p "$STATE_DIR"
 	: > "$HISTORY_FILE"
@@ -1044,6 +1178,18 @@ cmd_apply() {
 	client_to_client=$(uci_get client_to_client '1')
 	ike_props=$(uci_get ike_proposals 'aes256gcm16-prfsha256-ecp256,aes128gcm16-prfsha256-ecp256,aes256-sha256-ecp256')
 	esp_props=$(uci_get esp_proposals 'aes128gcm16-ecp256,aes256gcm16-ecp256,aes128gcm16,aes256gcm16')
+	local pqc_mode pqc_ike pqc_esp
+	pqc_mode=$(uci_get pqc_mode 'off')
+	pqc_ike="aes256gcm16-prfsha256-ecp256-ke1_mlkem768,aes256gcm16-prfsha256-ecp384-ke1_mlkem1024"
+	pqc_esp="aes256gcm16-ecp256-ke1_mlkem768,aes128gcm16-ecp256-ke1_mlkem768"
+	if [ "$pqc_mode" = "strict" ]; then
+		ike_props="$pqc_ike"
+		esp_props="$pqc_esp"
+	elif [ "$pqc_mode" = "hybrid" ]; then
+		case "$ike_props" in *mlkem*) ;; *) ike_props="${pqc_ike},${ike_props}" ;; esac
+		case "$esp_props" in *mlkem*) ;; *) esp_props="${pqc_esp},${esp_props}" ;; esac
+	fi
+	prune_history
 	rekey_ike=$(uci_get rekey_ike '24h')
 	rekey_child=$(uci_get rekey_child '8h')
 	dpd_delay=$(uci_get dpd_delay '30s')
@@ -1669,6 +1815,27 @@ cmd_status() {
 		active_sas_count=$(wc -l < "$sas_tmp" | tr -d ' ')
 	fi
 
+	local pqc_mode pqc_supported=false
+	pqc_mode=$(uci_get pqc_mode 'off')
+	if command -v swanctl >/dev/null 2>&1 && swanctl --list-algs 2>/dev/null | grep -q 'ML_KEM_768'; then
+		pqc_supported=true
+	elif openssl list -kem-algorithms 2>/dev/null | grep -qi 'ML-KEM-768'; then
+		pqc_supported=true
+	fi
+
+	local hist_bytes=0 state_bytes=0 hist_entries=0 max_days max_kb
+	max_days=$(uci_get history_max_days 90)
+	max_kb=$(uci_get history_max_kb 512)
+	case "$max_days" in *[!0-9]*|"") max_days=90 ;; esac
+	case "$max_kb" in *[!0-9]*|"") max_kb=512 ;; esac
+	if [ -f "$HISTORY_FILE" ]; then
+		hist_bytes=$(wc -c < "$HISTORY_FILE" 2>/dev/null | tr -d ' ')
+		hist_entries=$(wc -l < "$HISTORY_FILE" 2>/dev/null | tr -d ' ')
+	fi
+	if [ -d "$STATE_DIR" ]; then
+		state_bytes=$(find "$STATE_DIR" -type f -exec wc -c {} + 2>/dev/null | awk 'END{print $1+0}')
+	fi
+
 	printf '{'
 	printf '"service_running":%s,' "$running"
 	printf '"enabled":%s,' "$([ "$enabled" = "1" ] && echo true || echo false)"
@@ -1681,6 +1848,9 @@ cmd_status() {
 	printf '"client_to_client":%s,' "$([ "$client_to_client" = "1" ] && echo true || echo false)"
 	printf '"mtu":%s,' "${mtu:-1360}"
 	printf '"if_id":%s,' "${if_id:-1}"
+	printf '"pqc":{"mode":%s,"supported":%s},' "$(json_str "$pqc_mode")" "$pqc_supported"
+	printf '"storage":{"path":%s,"type":"flash","history_bytes":%d,"state_bytes":%d,"history_entries":%d,"max_days":%d,"max_kb":%d},' \
+		"$(json_str "$STATE_DIR")" "${hist_bytes:-0}" "${state_bytes:-0}" "${hist_entries:-0}" "$max_days" "$max_kb"
 	printf '"pki":{"ca_present":%s,"ca_cert_present":%s,"server_cert_present":%s,"ca_subject":%s,"ca_expiry":%s,"server_subject":%s,"server_expiry":%s,"server_san":%s},' \
 		"$ca_present" "$ca_cert_present" "$srv_present" \
 		"$(json_str "$ca_subj")" "$(json_str "$ca_exp")" \
@@ -1793,10 +1963,10 @@ cmd_status() {
 	printf '"traffic":{"live_rx":%s,"live_tx":%s,"total_rx":%s,"total_tx":%s},' \
 		"$total_live_rx" "$total_live_tx" "$((total_hist_rx + total_live_rx))" "$((total_hist_tx + total_live_tx))"
 
-	# History array (newest first, up to 50)
+	# History array (newest first, up to 200)
 	printf '"history":['
 	if [ -f "$HISTORY_FILE" ] && [ -s "$HISTORY_FILE" ]; then
-		tail -n 50 "$HISTORY_FILE" | awk -F'\t' '
+		tail -n 200 "$HISTORY_FILE" | awk -F'\t' '
 			function esc(s) {
 				gsub(/\\/, "\\\\", s)
 				gsub(/"/, "\\\"", s)
@@ -1842,9 +2012,16 @@ case "${1:-}" in
 		shift
 		cmd_edit "$@"
 		;;
+	rename)
+		shift
+		cmd_rename "${1:-}" "${2:-}"
+		;;
 	reissue)
 		shift
 		cmd_reissue "${1:-}"
+		;;
+	prune-history)
+		cmd_prune_history
 		;;
 	revoke)
 		shift

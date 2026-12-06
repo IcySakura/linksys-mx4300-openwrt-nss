@@ -34,7 +34,13 @@
 				"/usr/sbin/mx4300-ikev2 edit *": [
 					"exec"
 				],
+				"/usr/sbin/mx4300-ikev2 rename *": [
+					"exec"
+				],
 				"/usr/sbin/mx4300-ikev2 reissue *": [
+					"exec"
+				],
+				"/usr/sbin/mx4300-ikev2 prune-history": [
 					"exec"
 				],
 				"/usr/sbin/mx4300-ikev2 revoke *": [

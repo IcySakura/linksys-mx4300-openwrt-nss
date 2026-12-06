@@ -8,7 +8,11 @@ STATS_DIR="$STATE_DIR/stats"
 HISTORY_FILE="$STATE_DIR/history.tsv"
 LIVE_DIR="/tmp/mx4300-ikev2-live"
 LOCK_DIR="/tmp/mx4300-ikev2-updown.lock"
-MAX_HISTORY=200
+
+MAX_DAYS=$(uci -q get mx4300-ikev2.main.history_max_days 2>/dev/null || echo 90)
+MAX_KB=$(uci -q get mx4300-ikev2.main.history_max_kb 2>/dev/null || echo 512)
+case "$MAX_DAYS" in *[!0-9]*|"") MAX_DAYS=90 ;; esac
+case "$MAX_KB" in *[!0-9]*|"") MAX_KB=512 ;; esac
 
 case "$PLUTO_VERB" in
 	up-client|up-client-v6)
@@ -147,11 +151,20 @@ EOF
 	last_mode="$MODE"
 fi
 
-# Trim history to MAX_HISTORY lines.
+# Enforce configured retention (age in days and max file size in KiB).
 if [ -f "$HISTORY_FILE" ]; then
-	lines=$(wc -l < "$HISTORY_FILE" 2>/dev/null || echo 0)
-	if [ "$lines" -gt "$MAX_HISTORY" ]; then
-		tail -n "$MAX_HISTORY" "$HISTORY_FILE" > "$HISTORY_FILE.tmp.$$" && mv "$HISTORY_FILE.tmp.$$" "$HISTORY_FILE"
+	if [ "$MAX_DAYS" -gt 0 ]; then
+		cutoff=$((NOW - MAX_DAYS * 86400))
+		awk -F'\t' -v c="$cutoff" '($1 + 0) >= c' "$HISTORY_FILE" > "$HISTORY_FILE.tmp.$$" \
+			&& mv "$HISTORY_FILE.tmp.$$" "$HISTORY_FILE"
+	fi
+	if [ "$MAX_KB" -gt 0 ]; then
+		max_bytes=$((MAX_KB * 1024))
+		cur_bytes=$(wc -c < "$HISTORY_FILE" 2>/dev/null || echo 0)
+		if [ "$cur_bytes" -gt "$max_bytes" ]; then
+			tail -c "$max_bytes" "$HISTORY_FILE" | tail -n +2 > "$HISTORY_FILE.tmp.$$" \
+				&& mv "$HISTORY_FILE.tmp.$$" "$HISTORY_FILE"
+		fi
 	fi
 fi
 
