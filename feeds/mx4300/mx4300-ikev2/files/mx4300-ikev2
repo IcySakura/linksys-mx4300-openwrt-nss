@@ -1389,7 +1389,7 @@ EOF
     client-${cname}-split {
         version = 2
         proposals = $ike_props
-        encap = yes
+        encap = no
         mobike = yes
         fragmentation = yes
         send_certreq = yes
@@ -1450,7 +1450,7 @@ EOF
     client-${cname}-full {
         version = 2
         proposals = $ike_props
-        encap = yes
+        encap = no
         mobike = yes
         fragmentation = yes
         send_certreq = yes
@@ -1492,7 +1492,7 @@ EOF
     home-split {
         version = 2
         proposals = $ike_props
-        encap = yes
+        encap = no
         mobike = yes
         fragmentation = yes
         send_certreq = yes
@@ -1529,7 +1529,7 @@ EOF
     home-full {
         version = 2
         proposals = $ike_props
-        encap = yes
+        encap = no
         mobike = yes
         fragmentation = yes
         send_certreq = yes

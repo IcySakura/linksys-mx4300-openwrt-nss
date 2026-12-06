@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 13:35:20 -0800
-Subject: [PATCH 7/7] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
- and C2C
+Subject: [PATCH] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM and
+ C2C
 
 ---
  .../nss-wifi-drv/files/nss-wifi.flowtable     |   13 +-
@@ -11,11 +11,11 @@ Subject: [PATCH 7/7] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
  package/kernel/nss-wifi-drv/src/nss_flow.c    |   45 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |    5 +
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 1854 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 1918 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   41 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |    5 +-
- 10 files changed, 2008 insertions(+), 15 deletions(-)
+ 10 files changed, 2072 insertions(+), 15 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -306,10 +306,10 @@ index 1b3759bd42..543d930838 100644
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..7226538374
+index 0000000000..d4ad9ff09b
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,1854 @@
+@@ -0,0 +1,1918 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -782,6 +782,13 @@ index 0000000000..7226538374
 +		return 0;
 +	if (x->encap && x->encap->encap_type != UDP_ENCAP_ESPINUDP)
 +		return 0;
++	/* NSS 12.5 nss_ipsec_cmn supports IPv4 ESP, IPv4 UDP/4500 NAT-T, and
++	 * native IPv6 ESP (proto 50), but has no IPv6 UDP NAT-T mode. Leave
++	 * IPv6 UDP-encapsulated SAs on Linux XFRM rather than installing a
++	 * broken outer rule.
++	 */
++	if (x->props.family == AF_INET6 && x->encap)
++		return 0;
 +
 +	spec = &w->specs[w->count];
 +	memset(spec, 0, sizeof(*spec));
@@ -900,7 +907,7 @@ index 0000000000..7226538374
 +		memcpy(c->conn_rule.return_mac, gw_mac, ETH_ALEN);
 +		c->conn_rule.flow_interface_num = nss_ipsec.outer_if_c1;
 +		c->conn_rule.return_interface_num = wan_ifnum;
-+		c->conn_rule.flow_mtu = NSS_IPSEC_INNER_MTU;
++		c->conn_rule.flow_mtu = U16_MAX;
 +		c->conn_rule.return_mtu = wan_mtu;
 +		c->nexthop_rule.flow_nexthop = nss_ipsec.outer_if_c1;
 +		c->nexthop_rule.return_nexthop = wan_ifnum;
@@ -977,7 +984,7 @@ index 0000000000..7226538374
 +		memcpy(c->conn_rule.return_mac, gw_mac, ETH_ALEN);
 +		c->conn_rule.flow_interface_num = nss_ipsec.outer_if_c1;
 +		c->conn_rule.return_interface_num = wan_ifnum;
-+		c->conn_rule.flow_mtu = NSS_IPSEC_INNER_MTU;
++		c->conn_rule.flow_mtu = U16_MAX;
 +		c->conn_rule.return_mtu = wan_mtu;
 +		c->nexthop_rule.flow_nexthop = nss_ipsec.outer_if_c1;
 +		c->nexthop_rule.return_nexthop = wan_ifnum;
@@ -1181,8 +1188,23 @@ index 0000000000..7226538374
 +		m->msg.flow.flow_tuple.protocol = sa->tuple.protocol;
 +		m->msg.flow.flow_tuple.ip_ver = sa->tuple.ip_ver;
 +		m->msg.flow.sa_tuple = sa->tuple;
-+		nss_ipsec_msg_send(core, if_num, NSS_IPSEC_CMN_MSG_FLOW_CREATE,
-+				   m, sizeof(m->msg.flow));
++		ret = nss_ipsec_msg_send(core, if_num,
++					 NSS_IPSEC_CMN_MSG_FLOW_CREATE,
++					 m, sizeof(m->msg.flow));
++		if (ret || m->cm.error) {
++			dev_warn(core->dev,
++				 "ipsec: FLOW_CREATE decap spi %#x proto %u v%u failed: %d (err %u)\n",
++				 sa->tuple.spi_index, sa->tuple.protocol,
++				 sa->tuple.ip_ver, ret, m->cm.error);
++			memset(m, 0, sizeof(*m));
++			m->msg.sa.sa_tuple = sa->tuple;
++			nss_ipsec_msg_send(core, if_num,
++					   NSS_IPSEC_CMN_MSG_SA_DESTROY,
++					   m, sizeof(m->msg.sa));
++			kfree(sa);
++			nss_crypto_ctx_free(crypto_idx);
++			return ret ? ret : -EIO;
++		}
 +	}
 +
 +	sa->outer = nss_ipsec_outer_hold(spec);
@@ -1244,12 +1266,17 @@ index 0000000000..7226538374
 +	kfree_rcu(sa, rcu);
 +}
 +
++static void nss_ipsec_scan_xfrm_dev(void);
++
 +static void nss_ipsec_reconcile(struct work_struct *work)
 +{
 +	struct nss_ipsec_walk_ctx w = { .cap = NSS_IPSEC_MAX_SA };
 +	struct xfrm_state_walk walk;
 +	struct nss_ipsec_sa *sa, *tmp;
 +	u32 i;
++
++	if (READ_ONCE(nss_ipsec.ready) && !rcu_access_pointer(nss_ipsec.xfrm_dev))
++		nss_ipsec_scan_xfrm_dev();
 +
 +	guard(mutex)(&nss_ipsec_lock);
 +
@@ -1497,7 +1524,7 @@ index 0000000000..7226538374
 +		    const struct n2h_descriptor *desc, struct sk_buff *skb)
 +{
 +	u32 end = (u32)desc->payload_offs + desc->payload_len;
-+	int ifn = desc->interface_num;
++	u32 ifn = desc->interface_num;
 +	bool is_inner, is_outer;
 +	u8 ver;
 +
@@ -1505,12 +1532,49 @@ index 0000000000..7226538374
 +	    !READ_ONCE(nss_ipsec.ready))
 +		return false;
 +
-+	is_inner = (ifn == READ_ONCE(nss_ipsec.inner_if) ||
-+		    ifn == READ_ONCE(nss_ipsec.mdata_inner_if));
-+	is_outer = (ifn == READ_ONCE(nss_ipsec.outer_if) ||
-+		    ifn == READ_ONCE(nss_ipsec.mdata_outer_if));
-+	if (!is_inner && !is_outer)
++	is_inner = ((int)ifn == READ_ONCE(nss_ipsec.inner_if) ||
++		    (int)ifn == READ_ONCE(nss_ipsec.mdata_inner_if));
++	is_outer = ((int)ifn == READ_ONCE(nss_ipsec.outer_if) ||
++		    (int)ifn == READ_ONCE(nss_ipsec.mdata_outer_if));
++	if (!is_inner && !is_outer) {
++		/* Outer exceptions forwarded from Core 0 (e.g. UDP-4500 IKEv2
++		 * SPI==0 control/DPD frames or decap flow misses) arrive on
++		 * Core 1's N2H ring tagged with Core 0's original ingress
++		 * interface (1<<24 | ifnum) and the original Ethernet header.
++		 * Re-inject them onto Core 0's netdev instead of dropping.
++		 */
++		if ((ifn >> NSS_INTERFACE_COREID_SHIFT) == 1) {
++			u32 orig_ifnum = NSS_INTERFACE_NUM_GET(ifn);
++			struct nss_core *core0 = nss_core_get(0);
++			struct net_device *dev;
++
++			if (core0 && orig_ifnum < NSS_INTERFACE_MAX) {
++				dev = rcu_dereference_bh(core0->iface[orig_ifnum]);
++				if (dev) {
++					struct nss_core *owner =
++						nss_core_get(NSS_SKB_CB(skb)->core_id);
++
++					dma_unmap_single(owner ? owner->dev : core->dev,
++							 desc->buffer,
++							 NSS_EMPTY_BUFFER_ALLOC,
++							 DMA_FROM_DEVICE);
++					if (end > NSS_EMPTY_BUFFER_ALLOC ||
++					    desc->payload_len < ETH_HLEN) {
++						dev_kfree_skb_any(skb);
++						return true;
++					}
++					skb_reserve(skb, desc->payload_offs);
++					skb_put(skb, desc->payload_len);
++					skb->protocol = eth_type_trans(skb, dev);
++					dev_sw_netstats_rx_add(dev, desc->payload_len);
++					nss_ipsec.outer_except_rx++;
++					napi_gro_receive(napi, skb);
++					return true;
++				}
++			}
++		}
 +		return false;
++	}
 +
 +	{
 +		struct nss_core *owner = nss_core_get(NSS_SKB_CB(skb)->core_id);
@@ -2262,3 +2326,6 @@ index c77cc43908..0c870c1864 100644
  				    nss_mesh_recv(core, napi, desc, skb) ||
  				    nss_data_recv(core, napi, desc, skb))
  					goto next;
+-- 
+2.56.1
+
