@@ -15,11 +15,14 @@ const CMD = '/usr/sbin/mx4300-ikev2';
 const HISTORY_SHOWN = 15;
 
 const CSS = `
-.ikev2-shell { display: grid; gap: 16px; }
-.ikev2-pane { display: grid; gap: 16px; }
+.ikev2-shell { display: grid; gap: 16px; min-width: 0; }
+.ikev2-pane { display: grid; gap: 16px; min-width: 0; }
 .ikev2-pane.hidden { display: none; }
 .ikev2-pane > .cbi-section,
 .ikev2-cards > .cbi-section { margin-bottom: 0; }
+.ikev2-tabs { display: flex; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+.ikev2-tabs::-webkit-scrollbar { display: none; }
+.ikev2-tabs > li { flex: 0 0 auto; white-space: nowrap; }
 .ikev2-cards { display: flex; flex-wrap: wrap; gap: 16px; }
 .ikev2-cards > .cbi-section { flex: 1 1 210px; min-width: 0; margin: 0; }
 .ikev2-card small { display: block; color: var(--text-color-medium, #6b7280); overflow-wrap: anywhere; }
@@ -29,26 +32,53 @@ const CSS = `
 .ikev2-head h3 { margin: 0; }
 .ikev2-head small { color: var(--text-color-medium, #6b7280); }
 .ikev2-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ikev2-row-actions { justify-content: flex-end; }
 .ikev2-meta { display: block; font-size: 12px; color: var(--text-color-medium, #6b7280); overflow-wrap: anywhere; }
 .ikev2-name { font-weight: 600; margin-right: 6px; }
 .ikev2-table .td { vertical-align: middle; }
-.ikev2-mono { font-family: monospace; font-size: 12px; }
+.ikev2-mono { font-family: monospace; font-size: 12px; overflow-wrap: anywhere; word-break: break-word; }
 .ikev2-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .ikev2-chips .label { font-size: 11px; }
-.ikev2-tab-count { margin-left: 6px; font-size: 11px; opacity: .8; }
+.ikev2-tab-count { margin-left: 5px; font-size: 11px; opacity: .8; }
 .ikev2-pass-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 12px; }
-.ikev2-pass-row code { padding: 4px 8px; border-radius: 4px; background: var(--background-color-medium, rgba(0, 0, 0, .06)); font-size: 13px; }
+.ikev2-pass-row code { padding: 4px 8px; border-radius: 4px; background: var(--background-color-medium, rgba(0, 0, 0, .06)); font-size: 13px; overflow-wrap: anywhere; }
 .ikev2-more { margin-top: 8px; }
+.ikev2-modal-body { max-height: 66vh; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-right: 2px; }
 .ikev2-modal-group { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border-color-medium, rgba(0, 0, 0, .12)); }
 .ikev2-modal-group:first-child { padding-top: 0; margin-top: 0; border-top: 0; }
 .ikev2-modal-group h5 { margin: 0 0 2px; font-size: 14px; }
 .ikev2-modal-hint { margin: 0 0 10px; font-size: 12px; color: var(--text-color-medium, #6b7280); }
-.ikev2-modal-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border-color-medium, rgba(0, 0, 0, .12)); }
+.ikev2-modal-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-color-medium, rgba(0, 0, 0, .12)); }
 .ikev2-dl-box { padding: 12px; border-radius: 6px; background: var(--background-color-medium, rgba(0, 0, 0, .04)); margin-bottom: 12px; }
 .ikev2-dl-box p { margin: 0 0 10px; font-size: 13px; }
 .ikev2-storage-bar { height: 6px; margin: 8px 0 6px; border-radius: 3px; overflow: hidden; background: var(--border-color-medium, rgba(0, 0, 0, .12)); }
 .ikev2-storage-bar > i { display: block; height: 100%; background: var(--primary-color-high, #1976d2); transition: width .3s; }
 .ikev2-storage-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
+.ikev2-copy-btn { margin-left: 6px; padding: 2px 8px; font-size: 12px; }
+
+/* Tablet & Smartphone responsiveness */
+@media screen and (max-width: 768px) {
+	.ikev2-cards > .cbi-section { flex: 1 1 calc(50% - 8px); min-width: 180px; }
+	.ikev2-modal-body { max-height: 62vh; }
+}
+@media screen and (max-width: 640px) {
+	.ikev2-shell, .ikev2-pane { gap: 12px; }
+	.ikev2-cards { gap: 12px; }
+	.ikev2-cards > .cbi-section { flex: 1 1 100%; }
+	.ikev2-card strong { font-size: 18px; }
+	.ikev2-card .btn { width: 100%; min-height: 36px; }
+	.ikev2-head { flex-direction: column; align-items: stretch; }
+	.ikev2-head .ikev2-actions { justify-content: flex-start; }
+	.ikev2-row-actions { justify-content: flex-start; }
+	.ikev2-actions .btn { min-height: 34px; }
+	.ikev2-storage-row { flex-direction: column; align-items: stretch; }
+	.ikev2-dl-box .ikev2-actions .btn { flex: 1 1 100%; min-height: 38px; text-align: center; }
+	.ikev2-modal-body .cbi-input-text,
+	.ikev2-modal-body .cbi-input-select { width: 100%; max-width: 100%; box-sizing: border-box; }
+	.ikev2-modal-footer { justify-content: stretch; }
+	.ikev2-modal-footer .btn { flex: 1 1 auto; min-height: 38px; text-align: center; }
+	.ikev2-copy-btn { margin-left: 0; margin-top: 4px; display: inline-block; }
+}
 `;
 
 function api(args, raw) {
@@ -369,8 +399,7 @@ return view.extend({
 		let activeOs = detectPlatform();
 
 		const copyBtn = (label, value) => E('button', {
-			'class': 'btn cbi-button cbi-button-neutral',
-			'style': 'margin-left:6px;padding:2px 8px;font-size:12px',
+			'class': 'btn cbi-button cbi-button-neutral ikev2-copy-btn',
 			'click': () => copyText(value).then(() => {
 				ui.addNotification(null, E('p', {}, _('%s copied.').format(label)), 'info');
 			})
@@ -513,13 +542,13 @@ return view.extend({
 		};
 
 		const platforms = [
-			[ 'apple', _('Apple (iOS / macOS)') ],
+			[ 'apple', _('Apple') ],
 			[ 'android', _('Android') ],
 			[ 'windows', _('Windows') ],
 			[ 'linux', _('Linux') ]
 		];
 
-		const osTabs = E('ul', { 'class': 'cbi-tabmenu' }, platforms.map(([ id, label ]) =>
+		const osTabs = E('ul', { 'class': 'cbi-tabmenu ikev2-tabs' }, platforms.map(([ id, label ]) =>
 			E('li', {
 				'class': (id === activeOs) ? 'cbi-tab' : 'cbi-tab-disabled',
 				'data-os': id
@@ -544,7 +573,7 @@ return view.extend({
 
 		ui.showModal(_('Download & Setup: %s').format(profile.name), [
 			osTabs,
-			bodyContainer,
+			E('div', { 'class': 'ikev2-modal-body' }, [ bodyContainer ]),
 			E('div', { 'class': 'ikev2-modal-footer' }, [
 				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Close'))
 			])
@@ -770,9 +799,11 @@ return view.extend({
 		];
 
 		ui.showModal(_('Edit Profile: %s').format(profile.name), [
-			E('div', { 'class': 'ikev2-modal-group' }, routerFields),
-			E('div', { 'class': 'ikev2-modal-group' }, appleFields),
-			E('div', { 'class': 'ikev2-modal-group' }, certFields),
+			E('div', { 'class': 'ikev2-modal-body' }, [
+				E('div', { 'class': 'ikev2-modal-group' }, routerFields),
+				E('div', { 'class': 'ikev2-modal-group' }, appleFields),
+				E('div', { 'class': 'ikev2-modal-group' }, certFields)
+			]),
 			E('div', { 'class': 'ikev2-modal-footer' }, [
 				E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Cancel')),
 				E('button', {
@@ -1184,7 +1215,7 @@ return view.extend({
 					E('td', { 'class': 'td', 'data-title': _('Activity & Traffic') }, activityNodes),
 					E('td', { 'class': 'td', 'data-title': _('Certificate') }, certNodes),
 					E('td', { 'class': 'td right', 'data-title': _('Actions') }, [
-						E('div', { 'class': 'ikev2-actions', 'style': 'justify-content:flex-end' }, actions)
+						E('div', { 'class': 'ikev2-actions ikev2-row-actions' }, actions)
 					])
 				]));
 			});
@@ -1496,12 +1527,12 @@ return view.extend({
 
 			const tabs = [
 				[ 'overview', _('Overview'), null ],
-				[ 'profiles', _('Client Profiles'), this.tabCounts.profiles ],
-				[ 'history', _('Connection History'), this.tabCounts.history ],
+				[ 'profiles', _('Profiles'), this.tabCounts.profiles ],
+				[ 'history', _('History'), this.tabCounts.history ],
 				[ 'settings', _('Settings'), null ]
 			];
 
-			this.tabBar = E('ul', { 'class': 'cbi-tabmenu' }, tabs.map(([ id, label, extra ]) =>
+			this.tabBar = E('ul', { 'class': 'cbi-tabmenu ikev2-tabs' }, tabs.map(([ id, label, extra ]) =>
 				E('li', {
 					'class': (id === this.activeTab) ? 'cbi-tab' : 'cbi-tab-disabled',
 					'data-tab': id
