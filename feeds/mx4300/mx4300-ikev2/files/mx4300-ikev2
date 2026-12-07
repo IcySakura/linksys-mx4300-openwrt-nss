@@ -1071,7 +1071,9 @@ apply_hw_offload() {
 	[ -w "$CORE1_DBG/boot" ] || return 0
 	cur=$(cat "$CORE1_DBG/boot" 2>/dev/null || echo 0)
 	if [ "$cur" != "$want" ]; then
-		printf '%s\n' "$want" > "$CORE1_DBG/boot" 2>/dev/null || die "Failed to set NSS Core 1 state to $want"
+		echo "$want" > "$CORE1_DBG/boot" 2>/dev/null || true
+		cur=$(cat "$CORE1_DBG/boot" 2>/dev/null || echo 0)
+		[ "$cur" = "$want" ] || die "Failed to set NSS Core 1 state to $want"
 	fi
 	if uci -q get nss-wifi.general >/dev/null 2>&1; then
 		if [ "$(uci -q get nss-wifi.general.core1 2>/dev/null)" != "$want" ]; then

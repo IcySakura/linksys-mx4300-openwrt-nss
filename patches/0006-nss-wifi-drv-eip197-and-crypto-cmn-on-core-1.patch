@@ -1,18 +1,17 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 13:24:03 -0800
-Subject: [PATCH 6/7] nss-wifi-drv: initialize EIP-197 and nss_crypto_cmn on
- Core 1
+Subject: [PATCH] nss-wifi-drv: initialize EIP-197 and nss_crypto_cmn on Core 1
 
 Add the MX4300 EIP-197 DT node (0x39880000, crypto clocks) and implement EIP-197 hardware initialization (reset, HIA/PE/FRC/TRC/FLUE setup, kernel CSPRNG seeding, ifpp/ipue/ofpp/opue firmware loading) and Core 1 nss_crypto_cmn context management with /sys/kernel/debug/39400000.nss/crypto diagnostics.
 ---
- package/kernel/nss-wifi-drv/src/Makefile      |   6 +-
- package/kernel/nss-wifi-drv/src/nss_core.c    |  23 +-
- package/kernel/nss-wifi-drv/src/nss_crypto.c  | 990 ++++++++++++++++++
- package/kernel/nss-wifi-drv/src/nss_crypto.h  |  60 ++
- package/kernel/nss-wifi-drv/src/nss_ring.c    |   2 +
- .../linux/qualcommax/dts/ipq8174-mx4300.dts   |  13 +
- 6 files changed, 1090 insertions(+), 4 deletions(-)
+ package/kernel/nss-wifi-drv/src/Makefile      |    6 +-
+ package/kernel/nss-wifi-drv/src/nss_core.c    |   23 +-
+ package/kernel/nss-wifi-drv/src/nss_crypto.c  | 1059 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_crypto.h  |   60 +
+ package/kernel/nss-wifi-drv/src/nss_ring.c    |    2 +
+ .../linux/qualcommax/dts/ipq8174-mx4300.dts   |   13 +
+ 6 files changed, 1159 insertions(+), 4 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_crypto.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_crypto.h
 
@@ -33,7 +32,7 @@ index 75968008a3..13f156d63d 100644
  ccflags-y += -I$(src)/include
  ccflags-y += -DCONFIG_NSS_WIFI_DRV=1
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index 7a6f4af890..c2ef6c47ff 100644
+index debb522024..6e6598486f 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
 @@ -36,6 +36,7 @@
@@ -54,7 +53,7 @@ index 7a6f4af890..c2ef6c47ff 100644
  	if (core->id == 0)
  		qca_ppe_fw_carrier_set(core->conduit, NULL);
  	writel(1, core->nphys + NSS_CORE_RESET_CTRL);
-@@ -1207,8 +1211,11 @@ static void nss_core_restart(struct work_struct *work)
+@@ -1215,8 +1219,11 @@ static void nss_core_restart(struct work_struct *work)
  	scoped_guard(mutex, &core->lock)
  		if (READ_ONCE(core->up) && !core->loaded)
  			ret = nss_core_boot(core);
@@ -67,7 +66,7 @@ index 7a6f4af890..c2ef6c47ff 100644
  	/* After a fault the radios' interfaces are registered with the dead
  	 * instance; after a WLAN reset they are about to register again.
  	 */
-@@ -1267,6 +1274,9 @@ static int nss_boot_set(void *data, u64 val)
+@@ -1275,6 +1282,9 @@ static int nss_boot_set(void *data, u64 val)
  
  	nss_c2c_try_setup();
  
@@ -77,7 +76,7 @@ index 7a6f4af890..c2ef6c47ff 100644
  	if (core->id == 0) {
  		nss_phys_arm_ports(core);
  		/* The radios' interfaces registered with the last instance. */
-@@ -1707,6 +1717,13 @@ static const struct file_operations nss_c2c_fops = {
+@@ -1715,6 +1725,13 @@ static const struct file_operations nss_c2c_fops = {
  	.release = single_release,
  };
  
@@ -91,7 +90,7 @@ index 7a6f4af890..c2ef6c47ff 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -1931,6 +1948,10 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1939,6 +1956,10 @@ static int nss_probe(struct platform_device *pdev)
  	debugfs_create_file("load", 0400, core->debugfs, core, &nss_load_fops);
  	debugfs_create_file("c2c", 0600, core->debugfs, core, &nss_c2c_fops);
  
@@ -104,10 +103,10 @@ index 7a6f4af890..c2ef6c47ff 100644
  				    &nss_wifili_fops);
 diff --git a/package/kernel/nss-wifi-drv/src/nss_crypto.c b/package/kernel/nss-wifi-drv/src/nss_crypto.c
 new file mode 100644
-index 0000000000..1e2740becb
+index 0000000000..524ebee479
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_crypto.c
-@@ -0,0 +1,990 @@
+@@ -0,0 +1,1059 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* EIP-197 hardware initialization and Core 1 nss_crypto_cmn management.
 + *
@@ -139,6 +138,15 @@ index 0000000000..1e2740becb
 +#define EIP197_DMA_MASK_DEFAULT		0xff
 +#define EIP197_MAX_CTX_SIZE		32
 +
++#define EIP197_HIA_CDR_RING_SIZE(i)	((i) * 0x1000 + 0x18)
++#define EIP197_HIA_CDR_COUNT(i)		((i) * 0x1000 + 0x2c)
++#define EIP197_HIA_CDR_PROC_COUNT(i)	((i) * 0x1000 + 0x30)
++#define EIP197_HIA_CDR_STAT(i)		((i) * 0x1000 + 0x3c)
++#define EIP197_HIA_RDR_RING_SIZE(i)	((i) * 0x1000 + 0x818)
++#define EIP197_HIA_RDR_COUNT(i)		((i) * 0x1000 + 0x82c)
++#define EIP197_HIA_RDR_PROC_COUNT(i)	((i) * 0x1000 + 0x830)
++#define EIP197_HIA_RDR_STAT(i)		((i) * 0x1000 + 0x83c)
++
 +#define EIP197_HIA_DFE_CFG		0x0c000
 +#define EIP197_HIA_DFE_THR_CTRL		0x0c040
 +#define EIP197_HIA_DFE_THR_STAT		0x0c044
@@ -167,17 +175,23 @@ index 0000000000..1e2740becb
 +#define EIP197_HIA_LASIDE_SLAVE_CTRL0	0x1ff08
 +#define EIP197_HIA_LASIDE_MASTER_CTRL1	0x1ff0c
 +#define EIP197_HIA_INLINE_CTRL0		0x1ff80
++#define EIP197_HIA_MST_TIMEOUT_ERR	0x1ffd0
++#define EIP197_HIA_MST_CTRL		0x1fff4
 +
 +#define EIP197_PE_IN_DBUF_THR		0x20000
 +#define EIP197_PE_IN_TBUF_THR		0x20100
 +#define EIP197_PE_ICE_SCRATCH_RAM	0x20800
 +#define EIP197_METADATA_EN_OFFSET	0x20860
 +#define EIP197_PE_ICE_PUE_CTRL		0x20c80
++#define EIP197_PE_ICE_PUE_DBG		0x20c84
 +#define EIP197_PE_ICE_SCRATCH_CTRL	0x20d04
 +#define EIP197_PE_ICE_FPP_CTRL		0x20d80
++#define EIP197_PE_ICE_FPP_DBG		0x20d84
 +#define EIP197_PE_ICE_RAM_CTRL		0x20ff0
 +
 +#define EIP197_PE_EIP96_TOKEN_CTRL	0x21000
++#define EIP197_PE_EIP96_CONTEXT_CTRL	0x21008
++#define EIP197_PE_EIP96_CONTEXT_STAT	0x2100c
 +#define EIP197_PE_EIP96_OUT_BUF_CTRL	0x2101c
 +#define EIP197_PE_EIP96_PRNG_CTRL	0x21044
 +#define EIP197_PE_EIP96_PRNG_SEED_LO	0x21048
@@ -191,10 +205,14 @@ index 0000000000..1e2740becb
 +
 +#define EIP197_PE_OCE_SCRATCH_RAM	0x21400
 +#define EIP197_PE_OCE_PUE_CTRL		0x21880
++#define EIP197_PE_OCE_PUE_DBG		0x21884
 +#define EIP197_PE_OCE_SCRATCH_CTRL	0x21904
 +#define EIP197_PE_OCE_FPP_CTRL		0x21980
++#define EIP197_PE_OCE_FPP_DBG		0x21984
 +#define EIP197_PE_OCE_RAM_CTRL		0x21bf0
 +#define EIP197_PE_OUT_DBUF_THRES	0x21c00
++#define EIP197_PE_PE_INFLIGHT		0x21ff0
++#define EIP197_PE_PE_DEBUG		0x21ff4
 +
 +#define EIP197_CS_RAM_START		0x60000
 +#define EIP197_FRC_PARAMS		0x70020
@@ -503,6 +521,9 @@ index 0000000000..1e2740becb
 +	u64 tx_bytes;
 +	u64 fail_ctx;
 +	u64 fail_dma;
++	u64 ctx_rx_pkts;
++	u64 ctx_tx_pkts;
++	u64 ctx_fail;
 +	u64 ctx_allocs;
 +	u64 ctx_frees;
 +};
@@ -1065,18 +1086,26 @@ index 0000000000..1e2740becb
 +	if (core->id != 1 ||
 +	    NSS_INTERFACE_NUM_GET(ncm->interface) != NSS_INTERFACE_CRYPTO)
 +		return;
-+	if (ncm->type != NSS_CRYPTO_CMN_MSG_SYNC_NODE_STATS ||
-+	    len < offsetofend(struct nss_crypto_cmn_msg, msg.stats.nstats))
++	if (len < offsetofend(struct nss_crypto_cmn_msg, msg.stats.nstats))
 +		return;
 +
 +	m = container_of_const(ncm, struct nss_crypto_cmn_msg, cm);
-+	nss_crypto.rx_pkts += m->msg.stats.nstats.rx_packets;
-+	nss_crypto.rx_bytes += m->msg.stats.nstats.rx_bytes;
-+	nss_crypto.tx_pkts += m->msg.stats.nstats.tx_packets;
-+	nss_crypto.tx_bytes += m->msg.stats.nstats.tx_bytes;
-+	if (len >= offsetofend(struct nss_crypto_cmn_msg, msg.stats)) {
-+		nss_crypto.fail_ctx += m->msg.stats.fail_ctx;
-+		nss_crypto.fail_dma += m->msg.stats.fail_dma;
++	if (ncm->type == NSS_CRYPTO_CMN_MSG_SYNC_NODE_STATS) {
++		nss_crypto.rx_pkts += m->msg.stats.nstats.rx_packets;
++		nss_crypto.rx_bytes += m->msg.stats.nstats.rx_bytes;
++		nss_crypto.tx_pkts += m->msg.stats.nstats.tx_packets;
++		nss_crypto.tx_bytes += m->msg.stats.nstats.tx_bytes;
++		if (len >= offsetofend(struct nss_crypto_cmn_msg, msg.stats)) {
++			nss_crypto.fail_ctx += m->msg.stats.fail_ctx;
++			nss_crypto.fail_dma += m->msg.stats.fail_dma;
++		}
++	} else if (ncm->type == NSS_CRYPTO_CMN_MSG_SYNC_CTX_STATS) {
++		nss_crypto.ctx_rx_pkts += m->msg.stats.nstats.rx_packets;
++		nss_crypto.ctx_tx_pkts += m->msg.stats.nstats.tx_packets;
++		if (len >= offsetofend(struct nss_crypto_cmn_msg, msg.stats))
++			nss_crypto.ctx_fail += m->msg.stats.fail_version +
++					       m->msg.stats.fail_ctx +
++					       m->msg.stats.fail_dma;
 +	}
 +}
 +
@@ -1097,6 +1126,45 @@ index 0000000000..1e2740becb
 +		   nss_crypto.tx_pkts, nss_crypto.tx_bytes);
 +	seq_printf(s, "fail: ctx %llu dma %llu\n",
 +		   nss_crypto.fail_ctx, nss_crypto.fail_dma);
++	seq_printf(s, "ctx_stats: rx %llu tx %llu fail %llu\n",
++		   nss_crypto.ctx_rx_pkts, nss_crypto.ctx_tx_pkts,
++		   nss_crypto.ctx_fail);
++
++	if (nss_crypto.ready && nss_crypto.base) {
++		void __iomem *b = nss_crypto.base;
++		int r;
++
++		seq_printf(s, "hw_hia: dfe %#x dse %#x timeout %#x mst %#x ra %#x\n",
++			   ioread32(b + EIP197_HIA_DFE_THR_STAT),
++			   ioread32(b + EIP197_HIA_DSE_THR_STAT),
++			   ioread32(b + EIP197_HIA_MST_TIMEOUT_ERR),
++			   ioread32(b + EIP197_HIA_MST_CTRL),
++			   ioread32(b + EIP197_HIA_RA_PE_CTRL));
++		seq_printf(s, "hw_pe: ctx_ctrl %#x ctx_stat %#x inflight %#x dbg %#x ice %#x/%#x oce %#x/%#x\n",
++			   ioread32(b + EIP197_PE_EIP96_CONTEXT_CTRL),
++			   ioread32(b + EIP197_PE_EIP96_CONTEXT_STAT),
++			   ioread32(b + EIP197_PE_PE_INFLIGHT),
++			   ioread32(b + EIP197_PE_PE_DEBUG),
++			   ioread32(b + EIP197_PE_ICE_PUE_DBG),
++			   ioread32(b + EIP197_PE_ICE_FPP_DBG),
++			   ioread32(b + EIP197_PE_OCE_PUE_DBG),
++			   ioread32(b + EIP197_PE_OCE_FPP_DBG));
++		for (r = 0; r < 8; r++) {
++			u32 rsz = ioread32(b + EIP197_HIA_CDR_RING_SIZE(r));
++
++			if (!rsz)
++				continue;
++			seq_printf(s, "hw_ring%d: sz %#x/%#x cmd cnt %#x proc %#x stat %#x res cnt %#x proc %#x stat %#x\n",
++				   r, rsz,
++				   ioread32(b + EIP197_HIA_RDR_RING_SIZE(r)),
++				   ioread32(b + EIP197_HIA_CDR_COUNT(r)),
++				   ioread32(b + EIP197_HIA_CDR_PROC_COUNT(r)),
++				   ioread32(b + EIP197_HIA_CDR_STAT(r)),
++				   ioread32(b + EIP197_HIA_RDR_COUNT(r)),
++				   ioread32(b + EIP197_HIA_RDR_PROC_COUNT(r)),
++				   ioread32(b + EIP197_HIA_RDR_STAT(r)));
++		}
++	}
 +}
 diff --git a/package/kernel/nss-wifi-drv/src/nss_crypto.h b/package/kernel/nss-wifi-drv/src/nss_crypto.h
 new file mode 100644

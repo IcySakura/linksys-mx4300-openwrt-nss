@@ -11,11 +11,11 @@ Subject: [PATCH] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM and
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
  package/kernel/nss-wifi-drv/src/nss_flow.c    |   45 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |    5 +
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 1918 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2050 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   41 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
- package/kernel/nss-wifi-drv/src/nss_ring.c    |    5 +-
- 10 files changed, 2072 insertions(+), 15 deletions(-)
+ package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
+ 10 files changed, 2207 insertions(+), 17 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -82,7 +82,7 @@ index 13f156d63d..927fb8e1c1 100644
  ccflags-y += -I$(src)/include
  ccflags-y += -DCONFIG_NSS_WIFI_DRV=1
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index c2ef6c47ff..2493bac00b 100644
+index 6e6598486f..65dd400404 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
 @@ -37,6 +37,7 @@
@@ -105,7 +105,7 @@ index c2ef6c47ff..2493bac00b 100644
  
  	if (core->id == 0)
  		qca_ppe_fw_carrier_set(core->conduit, NULL);
-@@ -1213,8 +1216,8 @@ static void nss_core_restart(struct work_struct *work)
+@@ -1221,8 +1224,8 @@ static void nss_core_restart(struct work_struct *work)
  			ret = nss_core_boot(core);
  	if (!ret && READ_ONCE(core->running)) {
  		nss_c2c_try_setup();
@@ -116,7 +116,7 @@ index c2ef6c47ff..2493bac00b 100644
  	}
  	/* After a fault the radios' interfaces are registered with the dead
  	 * instance; after a WLAN reset they are about to register again.
-@@ -1274,8 +1277,8 @@ static int nss_boot_set(void *data, u64 val)
+@@ -1282,8 +1285,8 @@ static int nss_boot_set(void *data, u64 val)
  
  	nss_c2c_try_setup();
  
@@ -127,7 +127,7 @@ index c2ef6c47ff..2493bac00b 100644
  
  	if (core->id == 0) {
  		nss_phys_arm_ports(core);
-@@ -1724,6 +1727,13 @@ static int nss_crypto_show(struct seq_file *s, void *unused)
+@@ -1732,6 +1735,13 @@ static int nss_crypto_show(struct seq_file *s, void *unused)
  }
  DEFINE_SHOW_ATTRIBUTE(nss_crypto);
  
@@ -141,7 +141,7 @@ index c2ef6c47ff..2493bac00b 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -1948,9 +1958,12 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1956,9 +1966,12 @@ static int nss_probe(struct platform_device *pdev)
  	debugfs_create_file("load", 0400, core->debugfs, core, &nss_load_fops);
  	debugfs_create_file("c2c", 0600, core->debugfs, core, &nss_c2c_fops);
  
@@ -155,7 +155,7 @@ index c2ef6c47ff..2493bac00b 100644
  
  	if (core->id == 0) {
  		debugfs_create_file("wifili_start", 0400, core->debugfs, core,
-@@ -2041,12 +2054,18 @@ static int __init nss_module_init(void)
+@@ -2049,12 +2062,18 @@ static int __init nss_module_init(void)
  	if (ret)
  		goto mc;
  
@@ -175,7 +175,7 @@ index c2ef6c47ff..2493bac00b 100644
  redir:
  	nss_redir_exit();
  mc:
-@@ -2061,6 +2080,7 @@ module_init(nss_module_init);
+@@ -2069,6 +2088,7 @@ module_init(nss_module_init);
  static void __exit nss_module_exit(void)
  {
  	platform_driver_unregister(&nss_driver);
@@ -306,10 +306,10 @@ index 1b3759bd42..543d930838 100644
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..d4ad9ff09b
+index 0000000000..d2838d35be
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,1918 @@
+@@ -0,0 +1,2050 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -472,6 +472,34 @@ index 0000000000..d4ad9ff09b
 +	u16 max_sa;
 +};
 +
++struct nss_ipsec_cmn_sa_replay {
++	u64 seq_start;
++	u64 seq_cur;
++	u16 window_size;
++	u8 res[6];
++};
++
++struct nss_ipsec_cmn_sa_stats {
++	struct nss_cmn_node_stats cmn_stats;
++	u32 fail[22];
++};
++
++static const char *const nss_ipsec_sa_fail_names[22] = {
++	"headroom", "tailroom", "replay", "replay_dup", "replay_win",
++	"pbuf_crypto", "queue", "queue_crypto", "queue_nexthop",
++	"pbuf_alloc", "pbuf_linear", "pbuf_stats", "pbuf_align",
++	"cipher", "auth", "seq_ovf", "blk_len", "hash_len",
++	"xform", "crypto", "cle", "stopped",
++};
++
++struct nss_ipsec_cmn_sa_sync {
++	struct nss_ipsec_cmn_sa_replay replay;
++	struct nss_ipsec_cmn_sa_tuple sa_tuple;
++	struct nss_ipsec_cmn_sa_stats stats;
++};
++
++static_assert(sizeof(struct nss_ipsec_cmn_sa_sync) == 192);
++
 +struct nss_ipsec_cmn_ctx_stats {
 +	struct nss_cmn_node_stats cmn_stats;
 +	u32 exceptioned;
@@ -502,6 +530,7 @@ index 0000000000..d4ad9ff09b
 +		struct nss_ipsec_cmn_ctx ctx;
 +		struct nss_ipsec_cmn_sa sa;
 +		struct nss_ipsec_cmn_flow flow;
++		struct nss_ipsec_cmn_sa_sync sa_sync;
 +		struct nss_ipsec_cmn_ctx_sync ctx_sync;
 +	} msg;
 +};
@@ -548,6 +577,17 @@ index 0000000000..d4ad9ff09b
 +	u16 crypto_idx;
 +	bool decap;
 +	bool seen;
++
++	/* Firmware SA_SYNC telemetry (updated from NAPI softirq). */
++	u64 rx_pkts;
++	u64 rx_bytes;
++	u64 tx_pkts;
++	u64 tx_bytes;
++	u64 rx_drop;
++	u64 fail[22];
++	u64 seq_start;
++	u64 seq_cur;
++	u16 win_size;
 +};
 +
 +/* Snapshot captured under xfrm_state_walk spinlock and processed outside it. */
@@ -593,16 +633,27 @@ index 0000000000..d4ad9ff09b
 +	struct work_struct sync_work;
 +
 +	/* Firmware and host counters. */
++	u64 inner_rx_pkts;
 +	u64 inner_tx_pkts;
 +	u64 inner_tx_bytes;
 +	u64 outer_rx_pkts;
 +	u64 outer_rx_bytes;
++	u64 outer_tx_pkts;
++	u64 fw_rx_dropped;
 +	u64 fw_exceptioned;
++	u64 fw_linearized;
++	u64 fw_redirected;
 +	u64 fw_dropped;
 +	u64 fw_fail_sa;
 +	u64 fw_fail_flow;
++	u64 fw_fail_stats;
++	u64 fw_fail_exception;
 +	u64 fw_fail_transform;
++	u64 fw_fail_linearized;
++	u64 fw_fail_mdata_ver;
++	u64 fw_fail_ctx_active;
 +	u64 fw_fail_crypto;
++	u64 sa_sync_msgs;
 +	u64 inner_except_rx;
 +	u64 outer_except_rx;
 +	u64 mdata_encap_tx;
@@ -828,8 +879,10 @@ index 0000000000..d4ad9ff09b
 +		u32 rwin = x->replay_esn ? x->replay_esn->replay_window :
 +					   x->props.replay_window;
 +
++		/* NSS ipsec_cmn takes anti-replay window size in bytes (max 48). */
++		rwin = min_t(u32, rwin / BITS_PER_BYTE, 48);
 +		if (rwin) {
-+			spec->data.window_size = min_t(u32, rwin, 1024);
++			spec->data.window_size = rwin;
 +			spec->data.flags |= NSS_IPSEC_CMN_FLAG_ESP_REPLAY;
 +		}
 +	} else {
@@ -1523,19 +1576,30 @@ index 0000000000..d4ad9ff09b
 +bool nss_ipsec_recv(struct nss_core *core, struct napi_struct *napi,
 +		    const struct n2h_descriptor *desc, struct sk_buff *skb)
 +{
++	bool tx = NSS_SKB_CB(skb)->tx;
 +	u32 end = (u32)desc->payload_offs + desc->payload_len;
 +	u32 ifn = desc->interface_num;
-+	bool is_inner, is_outer;
++	u32 coreid = ifn >> NSS_INTERFACE_COREID_SHIFT;
++	u32 raw_ifn = NSS_INTERFACE_NUM_GET(ifn);
++	bool is_inner = false, is_outer = false;
++	struct nss_core *owner;
++	u32 buf_size;
 +	u8 ver;
 +
-+	if (core->id != 1 || desc->buffer_type != NSS_N2H_BUFFER_PACKET ||
-+	    !READ_ONCE(nss_ipsec.ready))
++	if (core->id != 1 || !READ_ONCE(nss_ipsec.ready))
++		return false;
++	if (desc->buffer_type != NSS_N2H_BUFFER_PACKET &&
++	    desc->buffer_type != NSS_N2H_BUFFER_PACKET_VIRTUAL)
++		return false;
++	if (tx && !NSS_SKB_CB(skb)->bidir)
 +		return false;
 +
-+	is_inner = ((int)ifn == READ_ONCE(nss_ipsec.inner_if) ||
-+		    (int)ifn == READ_ONCE(nss_ipsec.mdata_inner_if));
-+	is_outer = ((int)ifn == READ_ONCE(nss_ipsec.outer_if) ||
-+		    (int)ifn == READ_ONCE(nss_ipsec.mdata_outer_if));
++	if (coreid == 0 || coreid == 2) {
++		is_inner = ((int)raw_ifn == READ_ONCE(nss_ipsec.inner_if) ||
++			    (int)raw_ifn == READ_ONCE(nss_ipsec.mdata_inner_if));
++		is_outer = ((int)raw_ifn == READ_ONCE(nss_ipsec.outer_if) ||
++			    (int)raw_ifn == READ_ONCE(nss_ipsec.mdata_outer_if));
++	}
 +	if (!is_inner && !is_outer) {
 +		/* Outer exceptions forwarded from Core 0 (e.g. UDP-4500 IKEv2
 +		 * SPI==0 control/DPD frames or decap flow misses) arrive on
@@ -1543,17 +1607,14 @@ index 0000000000..d4ad9ff09b
 +		 * interface (1<<24 | ifnum) and the original Ethernet header.
 +		 * Re-inject them onto Core 0's netdev instead of dropping.
 +		 */
-+		if ((ifn >> NSS_INTERFACE_COREID_SHIFT) == 1) {
-+			u32 orig_ifnum = NSS_INTERFACE_NUM_GET(ifn);
++		if (!tx && coreid == 1) {
 +			struct nss_core *core0 = nss_core_get(0);
 +			struct net_device *dev;
 +
-+			if (core0 && orig_ifnum < NSS_INTERFACE_MAX) {
-+				dev = rcu_dereference_bh(core0->iface[orig_ifnum]);
++			if (core0 && raw_ifn < NSS_INTERFACE_MAX) {
++				dev = rcu_dereference_bh(core0->iface[raw_ifn]);
 +				if (dev) {
-+					struct nss_core *owner =
-+						nss_core_get(NSS_SKB_CB(skb)->core_id);
-+
++					owner = nss_core_get(NSS_SKB_CB(skb)->core_id);
 +					dma_unmap_single(owner ? owner->dev : core->dev,
 +							 desc->buffer,
 +							 NSS_EMPTY_BUFFER_ALLOC,
@@ -1576,20 +1637,26 @@ index 0000000000..d4ad9ff09b
 +		return false;
 +	}
 +
-+	{
-+		struct nss_core *owner = nss_core_get(NSS_SKB_CB(skb)->core_id);
-+
++	owner = nss_core_get(NSS_SKB_CB(skb)->core_id);
++	if (tx) {
++		buf_size = skb_end_pointer(skb) - skb->head;
++		dma_unmap_single(owner ? owner->dev : core->dev,
++				 NSS_SKB_CB(skb)->dma, buf_size,
++				 DMA_BIDIRECTIONAL);
++	} else {
++		buf_size = NSS_EMPTY_BUFFER_ALLOC;
 +		dma_unmap_single(owner ? owner->dev : core->dev, desc->buffer,
-+				 NSS_EMPTY_BUFFER_ALLOC, DMA_FROM_DEVICE);
++				 buf_size, DMA_FROM_DEVICE);
 +	}
 +
-+	if (end > NSS_EMPTY_BUFFER_ALLOC || desc->payload_len < sizeof(struct iphdr)) {
++	if (end > buf_size || desc->payload_len < sizeof(struct iphdr)) {
 +		dev_kfree_skb_any(skb);
 +		return true;
 +	}
 +
-+	skb_reserve(skb, desc->payload_offs);
-+	skb_put(skb, desc->payload_len);
++	skb->data = skb->head + desc->payload_offs;
++	skb->len = desc->payload_len;
++	skb_set_tail_pointer(skb, skb->len);
 +	skb_reset_mac_header(skb);
 +	skb_reset_network_header(skb);
 +	ver = ip_hdr(skb)->version;
@@ -1692,29 +1759,76 @@ index 0000000000..d4ad9ff09b
 +{
 +	const struct nss_ipsec_cmn_msg *m;
 +	u32 iface;
++	int i;
 +
-+	if (core->id != 1 || ncm->type != NSS_IPSEC_CMN_MSG_CTX_SYNC ||
-+	    len < offsetofend(struct nss_ipsec_cmn_msg, msg.ctx_sync))
++	if (core->id != 1)
 +		return;
 +
 +	iface = NSS_INTERFACE_NUM_GET(ncm->interface);
 +	m = container_of_const(ncm, struct nss_ipsec_cmn_msg, cm);
 +
-+	if (iface == nss_ipsec.inner_if || iface == nss_ipsec.mdata_inner_if) {
-+		nss_ipsec.inner_tx_pkts += m->msg.ctx_sync.stats.cmn_stats.tx_packets;
-+		nss_ipsec.inner_tx_bytes += m->msg.ctx_sync.stats.cmn_stats.tx_bytes;
-+	} else if (iface == nss_ipsec.outer_if || iface == nss_ipsec.mdata_outer_if) {
-+		nss_ipsec.outer_rx_pkts += m->msg.ctx_sync.stats.cmn_stats.rx_packets;
-+		nss_ipsec.outer_rx_bytes += m->msg.ctx_sync.stats.cmn_stats.rx_bytes;
++	if (ncm->type == NSS_IPSEC_CMN_MSG_CTX_SYNC) {
++		const struct nss_ipsec_cmn_ctx_stats *st = &m->msg.ctx_sync.stats;
++
++		if (len < offsetofend(struct nss_ipsec_cmn_msg, msg.ctx_sync))
++			return;
++
++		if (iface == nss_ipsec.inner_if || iface == nss_ipsec.mdata_inner_if) {
++			nss_ipsec.inner_rx_pkts += st->cmn_stats.rx_packets;
++			nss_ipsec.inner_tx_pkts += st->cmn_stats.tx_packets;
++			nss_ipsec.inner_tx_bytes += st->cmn_stats.tx_bytes;
++		} else if (iface == nss_ipsec.outer_if || iface == nss_ipsec.mdata_outer_if) {
++			nss_ipsec.outer_rx_pkts += st->cmn_stats.rx_packets;
++			nss_ipsec.outer_rx_bytes += st->cmn_stats.rx_bytes;
++			nss_ipsec.outer_tx_pkts += st->cmn_stats.tx_packets;
++		}
++
++		for (i = 0; i < ARRAY_SIZE(st->cmn_stats.rx_dropped); i++)
++			nss_ipsec.fw_rx_dropped += st->cmn_stats.rx_dropped[i];
++		nss_ipsec.fw_exceptioned += st->exceptioned;
++		nss_ipsec.fw_linearized += st->linearized;
++		nss_ipsec.fw_redirected += st->redirected;
++		nss_ipsec.fw_dropped += st->dropped;
++		nss_ipsec.fw_fail_sa += st->fail_sa;
++		nss_ipsec.fw_fail_flow += st->fail_flow;
++		nss_ipsec.fw_fail_stats += st->fail_stats;
++		nss_ipsec.fw_fail_exception += st->fail_exception;
++		nss_ipsec.fw_fail_transform += st->fail_transform;
++		nss_ipsec.fw_fail_linearized += st->fail_linearized;
++		nss_ipsec.fw_fail_mdata_ver += st->fail_mdata_ver;
++		nss_ipsec.fw_fail_ctx_active += st->fail_ctx_active;
++		nss_ipsec.fw_fail_crypto += st->fail_pbuf_crypto +
++					    st->fail_queue_crypto;
++		return;
 +	}
 +
-+	nss_ipsec.fw_exceptioned += m->msg.ctx_sync.stats.exceptioned;
-+	nss_ipsec.fw_dropped += m->msg.ctx_sync.stats.dropped;
-+	nss_ipsec.fw_fail_sa += m->msg.ctx_sync.stats.fail_sa;
-+	nss_ipsec.fw_fail_flow += m->msg.ctx_sync.stats.fail_flow;
-+	nss_ipsec.fw_fail_transform += m->msg.ctx_sync.stats.fail_transform;
-+	nss_ipsec.fw_fail_crypto += m->msg.ctx_sync.stats.fail_pbuf_crypto +
-+				    m->msg.ctx_sync.stats.fail_queue_crypto;
++	if (ncm->type == NSS_IPSEC_CMN_MSG_SA_SYNC) {
++		const struct nss_ipsec_cmn_sa_sync *ss = &m->msg.sa_sync;
++		struct nss_ipsec_sa *sa;
++
++		if (len < offsetofend(struct nss_ipsec_cmn_msg, msg.sa_sync))
++			return;
++
++		nss_ipsec.sa_sync_msgs++;
++		rcu_read_lock();
++		list_for_each_entry_rcu(sa, &nss_ipsec.sas, node) {
++			if (!nss_ipsec_sa_match(&sa->tuple, &ss->sa_tuple))
++				continue;
++			sa->rx_pkts += ss->stats.cmn_stats.rx_packets;
++			sa->rx_bytes += ss->stats.cmn_stats.rx_bytes;
++			sa->tx_pkts += ss->stats.cmn_stats.tx_packets;
++			sa->tx_bytes += ss->stats.cmn_stats.tx_bytes;
++			for (i = 0; i < ARRAY_SIZE(ss->stats.cmn_stats.rx_dropped); i++)
++				sa->rx_drop += ss->stats.cmn_stats.rx_dropped[i];
++			for (i = 0; i < ARRAY_SIZE(sa->fail); i++)
++				sa->fail[i] += ss->stats.fail[i];
++			sa->seq_start = ss->replay.seq_start;
++			sa->seq_cur = ss->replay.seq_cur;
++			sa->win_size = ss->replay.window_size;
++			break;
++		}
++		rcu_read_unlock();
++	}
 +}
 +
 +bool nss_ipsec_owns(int ifindex)
@@ -2153,6 +2267,13 @@ index 0000000000..d4ad9ff09b
 +		   nss_ipsec.fw_exceptioned, nss_ipsec.fw_dropped,
 +		   nss_ipsec.fw_fail_sa, nss_ipsec.fw_fail_flow,
 +		   nss_ipsec.fw_fail_transform, nss_ipsec.fw_fail_crypto);
++	seq_printf(s, "fw_ctx_more: in_rx %llu out_tx %llu rx_drop %llu linear %llu redir %llu f_except %llu f_active %llu f_mdata %llu f_linear %llu f_stats %llu sa_sync %llu\n",
++		   nss_ipsec.inner_rx_pkts, nss_ipsec.outer_tx_pkts,
++		   nss_ipsec.fw_rx_dropped, nss_ipsec.fw_linearized,
++		   nss_ipsec.fw_redirected, nss_ipsec.fw_fail_exception,
++		   nss_ipsec.fw_fail_ctx_active, nss_ipsec.fw_fail_mdata_ver,
++		   nss_ipsec.fw_fail_linearized, nss_ipsec.fw_fail_stats,
++		   nss_ipsec.sa_sync_msgs);
 +	seq_printf(s, "host: mdata_tx %llu drop %llu except_in %llu except_out %llu\n",
 +		   nss_ipsec.mdata_encap_tx, nss_ipsec.mdata_encap_drop,
 +		   nss_ipsec.inner_except_rx, nss_ipsec.outer_except_rx);
@@ -2160,12 +2281,23 @@ index 0000000000..d4ad9ff09b
 +		   nss_ipsec.flow_creates, nss_ipsec.flow_destroys,
 +		   nss_ipsec.outer_rules_pushed);
 +
-+	list_for_each_entry(sa, &nss_ipsec.sas, node)
-+		seq_printf(s, "sa %s spi %#x v%u proto %u sport %u dport %u crypto %u if_id %u\n",
++	list_for_each_entry(sa, &nss_ipsec.sas, node) {
++		int i;
++
++		seq_printf(s, "sa %s spi %#x v%u proto %u sport %u dport %u crypto %u if_id %u rx %llu tx %llu rdrop %llu seq %llu/%llu win %u",
 +			   sa->decap ? "decap" : "encap", sa->tuple.spi_index,
 +			   sa->tuple.ip_ver, sa->tuple.protocol,
 +			   sa->tuple.src_port, sa->tuple.dest_port,
-+			   sa->crypto_idx, sa->if_id);
++			   sa->crypto_idx, sa->if_id,
++			   sa->rx_pkts, sa->tx_pkts, sa->rx_drop,
++			   sa->seq_start, sa->seq_cur, sa->win_size);
++		for (i = 0; i < ARRAY_SIZE(sa->fail); i++)
++			if (sa->fail[i])
++				seq_printf(s, " f_%s=%llu",
++					   nss_ipsec_sa_fail_names[i],
++					   sa->fail[i]);
++		seq_putc(s, '\n');
++	}
 +
 +	list_for_each_entry(r, &nss_ipsec.outer_rules, node)
 +		seq_printf(s, "outer v%u proto %u ports %u->%u ref %u installed %u\n",
@@ -2297,7 +2429,7 @@ index bc3aab2aec..2eb38b6697 100644
  	return nss_wifili_probe(core, s);
  }
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ring.c b/package/kernel/nss-wifi-drv/src/nss_ring.c
-index c77cc43908..0c870c1864 100644
+index c77cc43908..43075e864c 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_ring.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_ring.c
 @@ -23,6 +23,7 @@
@@ -2316,7 +2448,26 @@ index c77cc43908..0c870c1864 100644
  
  	if (core->id != 0)
  		return;
-@@ -814,7 +816,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
+@@ -234,7 +236,7 @@ int nss_data_send(struct nss_core *core, struct sk_buff *skb, u32 if_num,
+ {
+ 	struct nss_if_mem_map *map = core->if_map;
+ 	struct nss_h2n_ring *ring;
+-	bool bidir = flags & NSS_H2N_FLAG_VIRTUAL_BUFFER;
++	bool bidir = (flags & NSS_H2N_FLAG_VIRTUAL_BUFFER) || core->id == 1;
+ 	enum dma_data_direction dir = bidir ? DMA_BIDIRECTIONAL : DMA_TO_DEVICE;
+ 	struct h2n_descriptor *desc;
+ 	dma_addr_t dma;
+@@ -792,7 +794,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
+ 				 * firmware did not route comes back in its own
+ 				 * buffer, as a packet rather than a completion.
+ 				 */
+-				if (nss_redir_recv(owner, desc, skb))
++				if (nss_ipsec_recv(core, napi, desc, skb) ||
++				    nss_redir_recv(owner, desc, skb))
+ 					goto next;
+ 				dma_unmap_single(owner->dev, NSS_SKB_CB(skb)->dma,
+ 						 skb_end_pointer(skb) - skb->head,
+@@ -814,7 +817,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
  				atomic_dec(&owner->buffers_queued);
  				if (owner != core)
  					peer_reclaimed = true;
@@ -2326,6 +2477,3 @@ index c77cc43908..0c870c1864 100644
  				    nss_mesh_recv(core, napi, desc, skb) ||
  				    nss_data_recv(core, napi, desc, skb))
  					goto next;
--- 
-2.56.1
-
