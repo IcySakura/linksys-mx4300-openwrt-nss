@@ -11,11 +11,11 @@ Subject: [PATCH] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM and
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
  package/kernel/nss-wifi-drv/src/nss_flow.c    |   45 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |    5 +
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2050 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2055 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   41 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
- 10 files changed, 2207 insertions(+), 17 deletions(-)
+ 10 files changed, 2212 insertions(+), 17 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -82,7 +82,7 @@ index 13f156d63d..927fb8e1c1 100644
  ccflags-y += -I$(src)/include
  ccflags-y += -DCONFIG_NSS_WIFI_DRV=1
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index 6e6598486f..65dd400404 100644
+index 3ff8978e3d..d422512cde 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
 @@ -37,6 +37,7 @@
@@ -127,7 +127,7 @@ index 6e6598486f..65dd400404 100644
  
  	if (core->id == 0) {
  		nss_phys_arm_ports(core);
-@@ -1732,6 +1735,13 @@ static int nss_crypto_show(struct seq_file *s, void *unused)
+@@ -1746,6 +1749,13 @@ static int nss_crypto_show(struct seq_file *s, void *unused)
  }
  DEFINE_SHOW_ATTRIBUTE(nss_crypto);
  
@@ -141,7 +141,7 @@ index 6e6598486f..65dd400404 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -1956,9 +1966,12 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1970,9 +1980,12 @@ static int nss_probe(struct platform_device *pdev)
  	debugfs_create_file("load", 0400, core->debugfs, core, &nss_load_fops);
  	debugfs_create_file("c2c", 0600, core->debugfs, core, &nss_c2c_fops);
  
@@ -155,7 +155,7 @@ index 6e6598486f..65dd400404 100644
  
  	if (core->id == 0) {
  		debugfs_create_file("wifili_start", 0400, core->debugfs, core,
-@@ -2049,12 +2062,18 @@ static int __init nss_module_init(void)
+@@ -2063,12 +2076,18 @@ static int __init nss_module_init(void)
  	if (ret)
  		goto mc;
  
@@ -175,7 +175,7 @@ index 6e6598486f..65dd400404 100644
  redir:
  	nss_redir_exit();
  mc:
-@@ -2069,6 +2088,7 @@ module_init(nss_module_init);
+@@ -2083,6 +2102,7 @@ module_init(nss_module_init);
  static void __exit nss_module_exit(void)
  {
  	platform_driver_unregister(&nss_driver);
@@ -306,10 +306,10 @@ index 1b3759bd42..543d930838 100644
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..d2838d35be
+index 0000000000..2b39b29578
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,2050 @@
+@@ -0,0 +1,2055 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -1547,7 +1547,8 @@ index 0000000000..d2838d35be
 +	skb_scrub_packet(skb, true);
 +
 +	mdata_if = READ_ONCE(nss_ipsec.mdata_inner_if);
-+	if (mdata_if < 0 || nss_data_send(core, skb, mdata_if, 0)) {
++	if (mdata_if < 0 ||
++	    nss_data_send(core, skb, mdata_if, NSS_H2N_FLAG_BUFFER_REUSABLE)) {
 +		nss_ipsec.mdata_encap_drop++;
 +		kfree_skb(skb);
 +		return NF_STOLEN;
@@ -1822,9 +1823,13 @@ index 0000000000..d2838d35be
 +				sa->rx_drop += ss->stats.cmn_stats.rx_dropped[i];
 +			for (i = 0; i < ARRAY_SIZE(sa->fail); i++)
 +				sa->fail[i] += ss->stats.fail[i];
-+			sa->seq_start = ss->replay.seq_start;
-+			sa->seq_cur = ss->replay.seq_cur;
-+			sa->win_size = ss->replay.window_size;
++			if (ss->stats.cmn_stats.rx_packets ||
++			    ss->stats.cmn_stats.tx_packets ||
++			    ss->replay.seq_cur) {
++				sa->seq_start = ss->replay.seq_start;
++				sa->seq_cur = ss->replay.seq_cur;
++				sa->win_size = ss->replay.window_size;
++			}
 +			break;
 +		}
 +		rcu_read_unlock();

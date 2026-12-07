@@ -5,16 +5,16 @@ Subject: [PATCH] nss-wifi-drv: enable NSS Core 1 boot and C2C pairing
 
 Enable the &nss1 DT node on Linksys MX4300 and extend nss-wifi-drv to support booting Core 1 independently of Core 0 (without touching EDMA, PPE, or Wi-Fi), with per-core buffer pool sizing, locked shared misc_reset updates, and automatic bidirectional C2C queue pairing plus /sys/kernel/debug/<core>/c2c diagnostics.
 ---
- package/kernel/nss-wifi-drv/src/nss_core.c    | 494 +++++++++++++-----
+ package/kernel/nss-wifi-drv/src/nss_core.c    | 508 +++++++++++++-----
  package/kernel/nss-wifi-drv/src/nss_drv.h     |  23 +-
  package/kernel/nss-wifi-drv/src/nss_meminfo.c |   5 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |   3 +
  package/kernel/nss-wifi-drv/src/nss_ring.c    |  45 +-
  .../linux/qualcommax/dts/ipq8174-mx4300.dts   |   9 +
- 6 files changed, 448 insertions(+), 131 deletions(-)
+ 6 files changed, 462 insertions(+), 131 deletions(-)
 
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index c2d7f95e5e..debb522024 100644
+index c2d7f95e5e..aa95a7a5ab 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
 @@ -42,10 +42,26 @@
@@ -557,7 +557,28 @@ index c2d7f95e5e..debb522024 100644
  
  	return 0;
  }
-@@ -1490,6 +1656,65 @@ static const struct attribute_group nss_sysfs_group = {
+@@ -1202,6 +1368,20 @@ static int nss_rx_show(struct seq_file *s, void *unused)
+ 		   atomic64_read(&core->rx_desync));
+ 	seq_printf(s, "tx returned twice: %llu\n", core->tx_dup);
+ 
++	if (core->running && core->if_map) {
++		seq_puts(s, "n2h:");
++		for (i = 0; i < NSS_N2H_RINGS; i++)
++			seq_printf(s, " q%d=%u/%u", i,
++				   READ_ONCE(core->if_map->n2h_nss_index[i]),
++				   READ_ONCE(core->if_map->n2h_hlos_index[i]));
++		seq_puts(s, "\nh2n:");
++		for (i = 0; i < NSS_H2N_RINGS; i++)
++			seq_printf(s, " q%d=%u/%u", i,
++				   READ_ONCE(core->if_map->h2n_nss_index[i]),
++				   READ_ONCE(core->if_map->h2n_hlos_index[i]));
++		seq_putc(s, '\n');
++	}
++
+ 	for (i = 0; i < core->ext_seen; i++) {
+ 		const struct nss_ext_seen *e = &core->ext[i];
+ 		int w;
+@@ -1490,6 +1670,65 @@ static const struct attribute_group nss_sysfs_group = {
  	.attrs = nss_sysfs_attrs,
  };
  
@@ -623,7 +644,7 @@ index c2d7f95e5e..debb522024 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -1610,6 +1835,9 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1610,6 +1849,9 @@ static int nss_probe(struct platform_device *pdev)
  	ret = of_property_read_u32(dev->of_node, "qcom,id", &core->id);
  	if (ret)
  		return dev_err_probe(dev, ret, "no qcom,id\n");
@@ -633,7 +654,7 @@ index c2d7f95e5e..debb522024 100644
  
  	ret = of_property_read_u32(dev->of_node, "qcom,load-addr", &load_addr);
  	if (ret)
-@@ -1621,7 +1849,11 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1621,7 +1863,11 @@ static int nss_probe(struct platform_device *pdev)
  		return dev_err_probe(dev, ret, "no qcom,max-frequency\n");
  	core->core_rate = rate;
  
@@ -646,7 +667,7 @@ index c2d7f95e5e..debb522024 100644
  	if (IS_ERR(core->nphys))
  		return PTR_ERR(core->nphys);
  
-@@ -1671,21 +1903,30 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1671,21 +1917,30 @@ static int nss_probe(struct platform_device *pdev)
  		return dev_err_probe(dev, -ERANGE,
  				     "load address is outside the region\n");
  
@@ -686,7 +707,7 @@ index c2d7f95e5e..debb522024 100644
  
  	core->debugfs = debugfs_create_dir(dev_name(dev), NULL);
  	debugfs_create_file("boot", 0600, core->debugfs, core, &nss_boot_fops);
-@@ -1694,27 +1935,30 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1694,27 +1949,30 @@ static int nss_probe(struct platform_device *pdev)
  	debugfs_create_file("msg_probe", 0400, core->debugfs, core,
  			    &nss_probe_fops);
  	debugfs_create_file("rx", 0400, core->debugfs, core, &nss_rx_fops);
@@ -737,7 +758,7 @@ index c2d7f95e5e..debb522024 100644
  
  	return 0;
  }
-@@ -1723,21 +1967,29 @@ static void nss_remove(struct platform_device *pdev)
+@@ -1723,21 +1981,29 @@ static void nss_remove(struct platform_device *pdev)
  {
  	struct nss_core *core = platform_get_drvdata(pdev);
  
