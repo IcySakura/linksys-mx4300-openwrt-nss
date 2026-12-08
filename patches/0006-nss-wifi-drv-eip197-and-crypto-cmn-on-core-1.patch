@@ -7,11 +7,11 @@ Add the MX4300 EIP-197 DT node (0x39880000, crypto clocks) and implement EIP-197
 ---
  package/kernel/nss-wifi-drv/src/Makefile      |    6 +-
  package/kernel/nss-wifi-drv/src/nss_core.c    |   23 +-
- package/kernel/nss-wifi-drv/src/nss_crypto.c  | 1134 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_crypto.c  | 1232 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_crypto.h  |   60 +
  package/kernel/nss-wifi-drv/src/nss_ring.c    |    2 +
  .../linux/qualcommax/dts/ipq8174-mx4300.dts   |   13 +
- 6 files changed, 1234 insertions(+), 4 deletions(-)
+ 6 files changed, 1332 insertions(+), 4 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_crypto.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_crypto.h
 
@@ -103,10 +103,10 @@ index aa95a7a5ab..3ff8978e3d 100644
  				    &nss_wifili_fops);
 diff --git a/package/kernel/nss-wifi-drv/src/nss_crypto.c b/package/kernel/nss-wifi-drv/src/nss_crypto.c
 new file mode 100644
-index 0000000000..af33109420
+index 0000000000..d43deef0e2
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_crypto.c
-@@ -0,0 +1,1134 @@
+@@ -0,0 +1,1232 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* EIP-197 hardware initialization and Core 1 nss_crypto_cmn management.
 + *
@@ -141,6 +141,8 @@ index 0000000000..af33109420
 +#define EIP197_HIA_CDR_BASE_LO(i)	((i) * 0x1000 + 0x00)
 +#define EIP197_HIA_CDR_RING_SIZE(i)	((i) * 0x1000 + 0x18)
 +#define EIP197_HIA_CDR_DESC_SIZE(i)	((i) * 0x1000 + 0x1c)
++#define EIP197_HIA_CDR_CFG(i)		((i) * 0x1000 + 0x20)
++#define EIP197_HIA_CDR_DMA_CFG(i)	((i) * 0x1000 + 0x24)
 +#define EIP197_HIA_CDR_COUNT(i)		((i) * 0x1000 + 0x2c)
 +#define EIP197_HIA_CDR_PROC_COUNT(i)	((i) * 0x1000 + 0x30)
 +#define EIP197_HIA_CDR_PREP_PNTR(i)	((i) * 0x1000 + 0x34)
@@ -149,6 +151,8 @@ index 0000000000..af33109420
 +#define EIP197_HIA_RDR_BASE_LO(i)	((i) * 0x1000 + 0x800)
 +#define EIP197_HIA_RDR_RING_SIZE(i)	((i) * 0x1000 + 0x818)
 +#define EIP197_HIA_RDR_DESC_SIZE(i)	((i) * 0x1000 + 0x81c)
++#define EIP197_HIA_RDR_CFG(i)		((i) * 0x1000 + 0x820)
++#define EIP197_HIA_RDR_DMA_CFG(i)	((i) * 0x1000 + 0x824)
 +#define EIP197_HIA_RDR_COUNT(i)		((i) * 0x1000 + 0x82c)
 +#define EIP197_HIA_RDR_PROC_COUNT(i)	((i) * 0x1000 + 0x830)
 +#define EIP197_HIA_RDR_PREP_PNTR(i)	((i) * 0x1000 + 0x834)
@@ -198,9 +202,12 @@ index 0000000000..af33109420
 +#define EIP197_PE_ICE_RAM_CTRL		0x20ff0
 +
 +#define EIP197_PE_EIP96_TOKEN_CTRL	0x21000
++#define EIP197_PE_EIP96_FUNC_EN		0x21004
 +#define EIP197_PE_EIP96_CONTEXT_CTRL	0x21008
 +#define EIP197_PE_EIP96_CONTEXT_STAT	0x2100c
 +#define EIP197_PE_EIP96_OUT_BUF_CTRL	0x2101c
++#define EIP197_PE_EIP96_TOKEN_CTRL2	0x2102c
++#define EIP197_PE_EIP96_FUNC2_EN	0x21030
 +#define EIP197_PE_EIP96_PRNG_CTRL	0x21044
 +#define EIP197_PE_EIP96_PRNG_SEED_LO	0x21048
 +#define EIP197_PE_EIP96_PRNG_SEED_HI	0x2104c
@@ -212,6 +219,7 @@ index 0000000000..af33109420
 +#define EIP197_PE_EIP96_LFSR_HI		0x21074
 +
 +#define EIP197_PE_OCE_SCRATCH_RAM	0x21400
++#define EIP197_OCE_OPUE_ECN_CFG_REG	0x21424
 +#define EIP197_PE_OCE_PUE_CTRL		0x21880
 +#define EIP197_PE_OCE_PUE_DBG		0x21884
 +#define EIP197_PE_OCE_SCRATCH_CTRL	0x21904
@@ -219,6 +227,7 @@ index 0000000000..af33109420
 +#define EIP197_PE_OCE_FPP_DBG		0x21984
 +#define EIP197_PE_OCE_RAM_CTRL		0x21bf0
 +#define EIP197_PE_OUT_DBUF_THRES	0x21c00
++#define EIP197_PE_PSE_FUNC_EN		0x21e04
 +#define EIP197_PE_PSE_CONTEXT_STAT	0x21e0c
 +#define EIP197_PE_PSE_OUT_TRANS_STAT	0x21e18
 +#define EIP197_PE_PE_INFLIGHT		0x21ff0
@@ -234,6 +243,8 @@ index 0000000000..af33109420
 +#define EIP197_TRC_PARAMS		0x70820
 +#define EIP197_TRC_FREECHAIN		0x70824
 +#define EIP197_TRC_PARAMS2		0x70828
++#define EIP197_TRC_ECCCTRL		0x70830
++#define EIP197_TRC_ECCSTAT		0x70834
 +#define EIP197_FLUE_CONFIG0		0x76010
 +#define EIP197_FLUE_OFFSET		0x76808
 +#define EIP197_FLUE_IFC_LUT0		0x76820
@@ -269,6 +280,7 @@ index 0000000000..af33109420
 +#define EIP197_RST_PE			0xc001
 +#define EIP197_ENB_PUE			0x1
 +#define EIP197_ENB_FPP			0x2
++#define EIP197_OCE_OPUE_ECN_DISABLE	0x0f
 +#define EIP197_ENB_MDATA		0x1
 +
 +#define EIP197_MAX_FLOW_REC		0x1b
@@ -523,6 +535,8 @@ index 0000000000..af33109420
 +	struct clk *clks[3];
 +	u32 dma_mask;
 +	u32 hw_version;
++	u32 fw_ver[NSS_CRYPTO_CMN_VER_WORDS];
++	u32 req_count;
 +	u32 seq;
 +	bool ready;
 +	DECLARE_BITMAP(ctx_used, NSS_CRYPTO_MAX_CTX);
@@ -847,6 +861,15 @@ index 0000000000..af33109420
 +	if (ret)
 +		return ret;
 +
++	/* Allow the classification microengines to complete startup init
++	 * before programming scratchpad feature flags.
++	 */
++	usleep_range(1000, 2000);
++
++	/* Disable OPUE ECN verification (required by EIP-197 2.5.7 firmware). */
++	iowrite32(EIP197_OCE_OPUE_ECN_DISABLE,
++		  base + EIP197_OCE_OPUE_ECN_CFG_REG);
++
 +	/* Enable 16-byte metadata pass-through from input to output. */
 +	iowrite32(EIP197_ENB_MDATA, base + EIP197_METADATA_EN_OFFSET);
 +	return 0;
@@ -934,6 +957,8 @@ index 0000000000..af33109420
 +		goto err_map;
 +	}
 +
++	memcpy(nss_crypto.fw_ver, m->msg.eng.fw_ver, sizeof(nss_crypto.fw_ver));
++	nss_crypto.req_count = m->msg.eng.req_count;
 +	nss_crypto.dma_mask = m->msg.eng.dma_mask;
 +	if (!nss_crypto.dma_mask) {
 +		dev_err(core->dev, "eip197: firmware reported zero DMA rings\n");
@@ -1121,38 +1146,69 @@ index 0000000000..af33109420
 +	}
 +}
 +
-+static void nss_crypto_dump_imem_desc(struct seq_file *s,
-+				      struct nss_core *core,
-+				      const char *tag, int ring,
-+				      u32 base, u32 rsz, u32 dsz,
-+				      u32 proc_pntr)
++static void nss_crypto_dump_tr(struct seq_file *s, struct nss_core *core,
++			       int ring, u32 ctx_lo)
++{
++	phys_addr_t pa = ctx_lo & ~3U;
++	void __iomem *tr;
++	u32 w;
++
++	if (!core || !pa || pa < core->region_base ||
++	    pa + 256 > core->region_base + core->region_size)
++		return;
++
++	tr = ioremap(pa, 256);
++	if (!tr)
++		return;
++
++	seq_printf(s, "hw_ring%d_tr@%#x(t%u):", ring, (u32)pa, ctx_lo & 3U);
++	for (w = 0; w < 64; w++)
++		seq_printf(s, " %08x", readl(tr + w * 4));
++	seq_putc(s, '\n');
++	iounmap(tr);
++}
++
++static u32 nss_crypto_dump_imem_desc(struct seq_file *s,
++				     struct nss_core *core,
++				     const char *tag, int ring,
++				     u32 base, u32 rsz, u32 dsz,
++				     u32 proc_pntr, bool prev)
 +{
 +	u32 rbytes = rsz & 0x00fffffc;
 +	u32 dwords = (dsz >> 16) & 0xff;
-+	u32 dbytes, off, w;
++	u32 dbytes, off, w, ctx_lo = 0;
 +	void __iomem *dp;
 +
 +	if (!core || !core->imem || !rbytes)
-+		return;
++		return 0;
 +	if (!dwords || dwords > 16)
 +		dwords = 16;
 +	dbytes = dwords * 4;
 +	if (rbytes < dbytes || base < core->imem_base ||
 +	    (u64)(base - core->imem_base) + rbytes > core->imem_size)
-+		return;
++		return 0;
 +
 +	proc_pntr &= 0x00fffffc;
 +	if (proc_pntr >= rbytes)
 +		proc_pntr %= rbytes;
-+	off = proc_pntr >= dbytes ? proc_pntr - dbytes : rbytes - dbytes;
++	if (prev)
++		off = proc_pntr >= dbytes ? proc_pntr - dbytes : rbytes - dbytes;
++	else
++		off = proc_pntr;
 +	if (off + dbytes > rbytes)
-+		return;
++		return 0;
 +
 +	dp = core->imem + (base - core->imem_base) + off;
 +	seq_printf(s, "hw_ring%d_%s@%#x:", ring, tag, base + off);
-+	for (w = 0; w < dwords; w++)
-+		seq_printf(s, " %08x", readl(dp + w * 4));
++	for (w = 0; w < dwords; w++) {
++		u32 v = readl(dp + w * 4);
++
++		if (w == 8)
++			ctx_lo = v;
++		seq_printf(s, " %08x", v);
++	}
 +	seq_putc(s, '\n');
++	return ctx_lo;
 +}
 +
 +void nss_crypto_print(struct seq_file *s)
@@ -1161,6 +1217,10 @@ index 0000000000..af33109420
 +
 +	seq_printf(s, "ready: %u\n", nss_crypto.ready);
 +	seq_printf(s, "hw_version: %#x\n", nss_crypto.hw_version);
++	seq_printf(s, "fw_ver: %#x %#x %#x %#x req_count: %u\n",
++		   nss_crypto.fw_ver[0], nss_crypto.fw_ver[1],
++		   nss_crypto.fw_ver[2], nss_crypto.fw_ver[3],
++		   nss_crypto.req_count);
 +	seq_printf(s, "dma_mask: %#x\n", nss_crypto.dma_mask);
 +	seq_printf(s, "contexts: %u / %u (alloc %llu free %llu)\n",
 +		   bitmap_weight(nss_crypto.ctx_used, NSS_CRYPTO_MAX_CTX),
@@ -1178,7 +1238,7 @@ index 0000000000..af33109420
 +
 +	if (nss_crypto.ready && nss_crypto.base) {
 +		void __iomem *b = nss_crypto.base;
-+		int r;
++		int r, i;
 +
 +		seq_printf(s, "hw_hia: dfe %#x dse %#x timeout %#x mst %#x ra %#x\n",
 +			   ioread32(b + EIP197_HIA_DFE_THR_STAT),
@@ -1195,16 +1255,43 @@ index 0000000000..af33109420
 +			   ioread32(b + EIP197_PE_ICE_FPP_DBG),
 +			   ioread32(b + EIP197_PE_OCE_PUE_DBG),
 +			   ioread32(b + EIP197_PE_OCE_FPP_DBG));
-+		seq_printf(s, "hw_pe2: tok %#x pse_ctx %#x pse_out %#x frc %#x trc %#x\n",
++		seq_printf(s, "hw_pe2: tok %#x tok2 %#x fn %#x fn2 %#x pse_fn %#x pse_ctx %#x pse_out %#x frc %#x trc %#x\n",
 +			   ioread32(b + EIP197_PE_EIP96_TOKEN_CTRL),
++			   ioread32(b + EIP197_PE_EIP96_TOKEN_CTRL2),
++			   ioread32(b + EIP197_PE_EIP96_FUNC_EN),
++			   ioread32(b + EIP197_PE_EIP96_FUNC2_EN),
++			   ioread32(b + EIP197_PE_PSE_FUNC_EN),
 +			   ioread32(b + EIP197_PE_PSE_CONTEXT_STAT),
 +			   ioread32(b + EIP197_PE_PSE_OUT_TRANS_STAT),
 +			   ioread32(b + EIP197_FRC_LASTRES),
 +			   ioread32(b + EIP197_TRC_LASTRES));
++		seq_printf(s, "hw_pe3: ice_ctrl %#x/%#x oce_ctrl %#x/%#x trc_p %#x/%#x fc %#x ecc %#x/%#x flue %#x/%#x\n",
++			   ioread32(b + EIP197_PE_ICE_PUE_CTRL),
++			   ioread32(b + EIP197_PE_ICE_FPP_CTRL),
++			   ioread32(b + EIP197_PE_OCE_PUE_CTRL),
++			   ioread32(b + EIP197_PE_OCE_FPP_CTRL),
++			   ioread32(b + EIP197_TRC_PARAMS),
++			   ioread32(b + EIP197_TRC_PARAMS2),
++			   ioread32(b + EIP197_TRC_FREECHAIN),
++			   ioread32(b + EIP197_TRC_ECCCTRL),
++			   ioread32(b + EIP197_TRC_ECCSTAT),
++			   ioread32(b + EIP197_FLUE_CONFIG0),
++			   ioread32(b + EIP197_FLUE_OFFSET));
++		seq_puts(s, "hw_ice_sram:");
++		for (i = 0; i < EIP197_MAX_SCRATCH_RAM; i++)
++			seq_printf(s, " %08x",
++				   ioread32(b + EIP197_PE_ICE_SCRATCH_RAM + i * 4));
++		seq_putc(s, '\n');
++		seq_puts(s, "hw_oce_sram:");
++		for (i = 0; i < EIP197_MAX_SCRATCH_RAM; i++)
++			seq_printf(s, " %08x",
++				   ioread32(b + EIP197_PE_OCE_SCRATCH_RAM + i * 4));
++		seq_putc(s, '\n');
 +		for (r = 0; r < 8; r++) {
 +			u32 csz = ioread32(b + EIP197_HIA_CDR_RING_SIZE(r));
 +			u32 rsz, cbase, rbase, cdsz, rdsz;
 +			u32 cproc, rproc, cprep_p, cproc_p, rprep_p, rproc_p;
++			u32 ctx_lo;
 +
 +			if (!csz)
 +				continue;
@@ -1219,25 +1306,36 @@ index 0000000000..af33109420
 +			cproc_p = ioread32(b + EIP197_HIA_CDR_PROC_PNTR(r));
 +			rprep_p = ioread32(b + EIP197_HIA_RDR_PREP_PNTR(r));
 +			rproc_p = ioread32(b + EIP197_HIA_RDR_PROC_PNTR(r));
-+			seq_printf(s, "hw_ring%d: sz %#x/%#x cmd cnt %#x proc %#x stat %#x ptr %#x/%#x res cnt %#x proc %#x stat %#x ptr %#x/%#x base %#x/%#x dsz %#x/%#x\n",
++			seq_printf(s, "hw_ring%d: sz %#x/%#x cmd cnt %#x proc %#x stat %#x ptr %#x/%#x cfg %#x dma %#x res cnt %#x proc %#x stat %#x ptr %#x/%#x cfg %#x dma %#x base %#x/%#x dsz %#x/%#x\n",
 +				   r, csz, rsz,
 +				   ioread32(b + EIP197_HIA_CDR_COUNT(r)),
 +				   cproc,
 +				   ioread32(b + EIP197_HIA_CDR_STAT(r)),
 +				   cprep_p, cproc_p,
++				   ioread32(b + EIP197_HIA_CDR_CFG(r)),
++				   ioread32(b + EIP197_HIA_CDR_DMA_CFG(r)),
 +				   ioread32(b + EIP197_HIA_RDR_COUNT(r)),
 +				   rproc,
 +				   ioread32(b + EIP197_HIA_RDR_STAT(r)),
 +				   rprep_p, rproc_p,
++				   ioread32(b + EIP197_HIA_RDR_CFG(r)),
++				   ioread32(b + EIP197_HIA_RDR_DMA_CFG(r)),
 +				   cbase, rbase, cdsz, rdsz);
-+			if (cproc || cproc_p)
-+				nss_crypto_dump_imem_desc(s, nss_crypto.core,
-+							  "cmd", r, cbase, csz,
-+							  cdsz, cproc_p);
-+			if (rproc || rproc_p)
++			if (cproc || cproc_p) {
++				ctx_lo = nss_crypto_dump_imem_desc(s, nss_crypto.core,
++								   "cmd", r, cbase, csz,
++								   cdsz, cproc_p, true);
++				if (ctx_lo)
++					nss_crypto_dump_tr(s, nss_crypto.core, r, ctx_lo);
++			}
++			if (rproc || rproc_p) {
 +				nss_crypto_dump_imem_desc(s, nss_crypto.core,
 +							  "res", r, rbase, rsz,
-+							  rdsz, rproc_p);
++							  rdsz, rproc_p, true);
++				nss_crypto_dump_imem_desc(s, nss_crypto.core,
++							  "rnext", r, rbase, rsz,
++							  rdsz, rproc_p, false);
++			}
 +		}
 +	}
 +}

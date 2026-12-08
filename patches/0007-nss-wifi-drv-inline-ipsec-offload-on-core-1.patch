@@ -306,7 +306,7 @@ index 1b3759bd42..543d930838 100644
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..2b39b29578
+index 0000000000..23a8b69fb1
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 @@ -0,0 +1,2055 @@
@@ -1823,12 +1823,12 @@ index 0000000000..2b39b29578
 +				sa->rx_drop += ss->stats.cmn_stats.rx_dropped[i];
 +			for (i = 0; i < ARRAY_SIZE(sa->fail); i++)
 +				sa->fail[i] += ss->stats.fail[i];
-+			if (ss->stats.cmn_stats.rx_packets ||
-+			    ss->stats.cmn_stats.tx_packets ||
-+			    ss->replay.seq_cur) {
++			if (sa->data.window_size &&
++			    (ss->stats.cmn_stats.rx_packets ||
++			     ss->stats.cmn_stats.tx_packets)) {
 +				sa->seq_start = ss->replay.seq_start;
 +				sa->seq_cur = ss->replay.seq_cur;
-+				sa->win_size = ss->replay.window_size;
++				sa->win_size = sa->data.window_size;
 +			}
 +			break;
 +		}
