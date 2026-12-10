@@ -11,11 +11,11 @@ Subject: [PATCH] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM and
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
  package/kernel/nss-wifi-drv/src/nss_flow.c    |   45 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |    5 +
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2055 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2119 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   41 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
- 10 files changed, 2212 insertions(+), 17 deletions(-)
+ 10 files changed, 2276 insertions(+), 17 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -306,10 +306,10 @@ index 1b3759bd42..543d930838 100644
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..23a8b69fb1
+index 0000000000..ec1b986192
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,2055 @@
+@@ -0,0 +1,2119 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -353,6 +353,7 @@ index 0000000000..23a8b69fb1
 +#include <net/addrconf.h>
 +#include <net/dst.h>
 +#include <net/esp.h>
++#include <net/gso.h>
 +#include <net/ip.h>
 +#include <net/ip6_route.h>
 +#include <net/neighbour.h>
@@ -1460,6 +1461,68 @@ index 0000000000..23a8b69fb1
 +	return false;
 +}
 +
++static void nss_ipsec_mdata_send_one(struct nss_core *core, struct sk_buff *skb,
++				     const struct nss_ipsec_cmn_sa_tuple *sa_tuple)
++{
++	struct nss_ipsec_cmn_mdata *mdata;
++	u16 data_len;
++	int mdata_if;
++
++	if (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb)) {
++		nss_ipsec.mdata_encap_drop++;
++		kfree_skb(skb);
++		return;
++	}
++
++	if (skb_linearize(skb)) {
++		nss_ipsec.mdata_encap_drop++;
++		kfree_skb(skb);
++		return;
++	}
++
++	if (skb_cloned(skb) || skb_headroom(skb) < NSS_IPSEC_TX_HEADROOM ||
++	    skb_tailroom(skb) < NSS_IPSEC_TX_TAILROOM) {
++		if (pskb_expand_head(skb, NSS_IPSEC_TX_HEADROOM,
++				     NSS_IPSEC_TX_TAILROOM, GFP_ATOMIC)) {
++			nss_ipsec.mdata_encap_drop++;
++			kfree_skb(skb);
++			return;
++		}
++	}
++
++	data_len = skb->len;
++	skb_put(skb, NSS_IPSEC_TX_TAILROOM);
++
++	/* Align metadata start to 4 bytes, matching nss_ipsecmgr_tunnel_push_mdata(). */
++	{
++		u8 *data = skb->data;
++		u8 *mo_ptr = PTR_ALIGN(data - (sizeof(*mdata) + sizeof(u32)),
++				       sizeof(u32));
++		u16 mlen = data - mo_ptr;
++
++		mdata = skb_push(skb, mlen);
++		memset(mdata, 0, mlen);
++		mdata->cm.version = NSS_IPSEC_CMN_MDATA_VERSION;
++		mdata->cm.origin = NSS_IPSEC_CMN_MDATA_ORIGIN_HOST;
++		mdata->cm.len = mlen;
++		mdata->cm.magic = NSS_IPSEC_CMN_MDATA_MAGIC;
++		mdata->encap.sa = *sa_tuple;
++		mdata->encap.data_len = data_len;
++	}
++
++	skb_scrub_packet(skb, true);
++
++	mdata_if = READ_ONCE(nss_ipsec.mdata_inner_if);
++	if (mdata_if < 0 ||
++	    nss_data_send(core, skb, mdata_if, NSS_H2N_FLAG_BUFFER_REUSABLE)) {
++		nss_ipsec.mdata_encap_drop++;
++		kfree_skb(skb);
++		return;
++	}
++
++	nss_ipsec.mdata_encap_tx++;
++}
++
 +/* Host/slow-path outbound packets leaving xfrm0 are sent through Core 1's
 + * mdata_inner_if so Core 1 owns 100% of ESP sequence numbers for offloaded SAs.
 + */
@@ -1468,11 +1531,8 @@ index 0000000000..23a8b69fb1
 +{
 +	struct nss_core *core = READ_ONCE(nss_ipsec.core);
 +	struct nss_ipsec_cmn_sa_tuple sa_tuple;
-+	struct nss_ipsec_cmn_mdata *mdata;
 +	struct dst_entry *dst;
 +	struct flowi fl = {};
-+	u16 data_len;
-+	int mdata_if;
 +
 +	if (!READ_ONCE(nss_ipsec.ready) || !core || !READ_ONCE(core->running))
 +		return NF_ACCEPT;
@@ -1504,57 +1564,25 @@ index 0000000000..23a8b69fb1
 +	if (!nss_ipsec_lookup_encap_sa(&fl, dst, &sa_tuple))
 +		return NF_ACCEPT;
 +
-+	if (skb_is_gso(skb))
-+		return NF_ACCEPT;
++	if (skb_is_gso(skb)) {
++		struct sk_buff *segs, *seg, *next;
 +
-+	if (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb))
-+		return NF_DROP;
-+
-+	if (skb_linearize(skb)) {
-+		nss_ipsec.mdata_encap_drop++;
-+		return NF_DROP;
-+	}
-+
-+	if (skb_cloned(skb) || skb_headroom(skb) < NSS_IPSEC_TX_HEADROOM ||
-+	    skb_tailroom(skb) < NSS_IPSEC_TX_TAILROOM) {
-+		if (pskb_expand_head(skb, NSS_IPSEC_TX_HEADROOM,
-+				     NSS_IPSEC_TX_TAILROOM, GFP_ATOMIC)) {
++		skb->protocol = (state->pf == NFPROTO_IPV4) ?
++				htons(ETH_P_IP) : htons(ETH_P_IPV6);
++		segs = skb_gso_segment(skb, 0);
++		if (IS_ERR_OR_NULL(segs)) {
 +			nss_ipsec.mdata_encap_drop++;
 +			return NF_DROP;
 +		}
-+	}
-+
-+	data_len = skb->len;
-+	skb_put(skb, NSS_IPSEC_TX_TAILROOM);
-+
-+	/* Align metadata start to 4 bytes, matching nss_ipsecmgr_tunnel_push_mdata(). */
-+	{
-+		u8 *data = skb->data;
-+		u8 *mo_ptr = PTR_ALIGN(data - (sizeof(*mdata) + sizeof(u32)),
-+				       sizeof(u32));
-+		u16 mlen = data - mo_ptr;
-+
-+		mdata = skb_push(skb, mlen);
-+		memset(mdata, 0, mlen);
-+		mdata->cm.version = NSS_IPSEC_CMN_MDATA_VERSION;
-+		mdata->cm.origin = NSS_IPSEC_CMN_MDATA_ORIGIN_HOST;
-+		mdata->cm.len = mlen;
-+		mdata->cm.magic = NSS_IPSEC_CMN_MDATA_MAGIC;
-+		mdata->encap.sa = sa_tuple;
-+		mdata->encap.data_len = data_len;
-+	}
-+
-+	skb_scrub_packet(skb, true);
-+
-+	mdata_if = READ_ONCE(nss_ipsec.mdata_inner_if);
-+	if (mdata_if < 0 ||
-+	    nss_data_send(core, skb, mdata_if, NSS_H2N_FLAG_BUFFER_REUSABLE)) {
-+		nss_ipsec.mdata_encap_drop++;
-+		kfree_skb(skb);
++		consume_skb(skb);
++		skb_list_walk_safe(segs, seg, next) {
++			skb_mark_not_on_list(seg);
++			nss_ipsec_mdata_send_one(core, seg, &sa_tuple);
++		}
 +		return NF_STOLEN;
 +	}
 +
-+	nss_ipsec.mdata_encap_tx++;
++	nss_ipsec_mdata_send_one(core, skb, &sa_tuple);
 +	return NF_STOLEN;
 +}
 +
@@ -1573,11 +1601,13 @@ index 0000000000..23a8b69fb1
 +	},
 +};
 +
-+/* Core 1 exception receive handler (decrypted inner or outer ESP/IKEv2). */
++/* IPsec exception receive handler (Core 0 or Core 1 N2H rings). */
 +bool nss_ipsec_recv(struct nss_core *core, struct napi_struct *napi,
 +		    const struct n2h_descriptor *desc, struct sk_buff *skb)
 +{
 +	bool tx = NSS_SKB_CB(skb)->tx;
++	dma_addr_t dma = NSS_SKB_CB(skb)->dma;
++	u8 owner_id = NSS_SKB_CB(skb)->core_id;
 +	u32 end = (u32)desc->payload_offs + desc->payload_len;
 +	u32 ifn = desc->interface_num;
 +	u32 coreid = ifn >> NSS_INTERFACE_COREID_SHIFT;
@@ -1587,7 +1617,7 @@ index 0000000000..23a8b69fb1
 +	u32 buf_size;
 +	u8 ver;
 +
-+	if (core->id != 1 || !READ_ONCE(nss_ipsec.ready))
++	if (!READ_ONCE(nss_ipsec.ready))
 +		return false;
 +	if (desc->buffer_type != NSS_N2H_BUFFER_PACKET &&
 +	    desc->buffer_type != NSS_N2H_BUFFER_PACKET_VIRTUAL)
@@ -1595,7 +1625,11 @@ index 0000000000..23a8b69fb1
 +	if (tx && !NSS_SKB_CB(skb)->bidir)
 +		return false;
 +
-+	if (coreid == 0 || coreid == 2) {
++	/* Core 0 delivers exceptions for Core 1's IPsec interfaces tagged with
++	 * coreid == 2 (0x02000000 | ifnum). Core 1 delivers local exceptions
++	 * tagged with coreid == 0 or coreid == 2.
++	 */
++	if (coreid == 2 || (core->id == 1 && coreid == 0)) {
 +		is_inner = ((int)raw_ifn == READ_ONCE(nss_ipsec.inner_if) ||
 +			    (int)raw_ifn == READ_ONCE(nss_ipsec.mdata_inner_if));
 +		is_outer = ((int)raw_ifn == READ_ONCE(nss_ipsec.outer_if) ||
@@ -1608,18 +1642,19 @@ index 0000000000..23a8b69fb1
 +		 * interface (1<<24 | ifnum) and the original Ethernet header.
 +		 * Re-inject them onto Core 0's netdev instead of dropping.
 +		 */
-+		if (!tx && coreid == 1) {
++		if (core->id == 1 && !tx && coreid == 1) {
 +			struct nss_core *core0 = nss_core_get(0);
 +			struct net_device *dev;
 +
 +			if (core0 && raw_ifn < NSS_INTERFACE_MAX) {
 +				dev = rcu_dereference_bh(core0->iface[raw_ifn]);
 +				if (dev) {
-+					owner = nss_core_get(NSS_SKB_CB(skb)->core_id);
++					owner = nss_core_get(owner_id);
 +					dma_unmap_single(owner ? owner->dev : core->dev,
-+							 desc->buffer,
++							 dma,
 +							 NSS_EMPTY_BUFFER_ALLOC,
 +							 DMA_FROM_DEVICE);
++					memset(skb->cb, 0, sizeof(skb->cb));
 +					if (end > NSS_EMPTY_BUFFER_ALLOC ||
 +					    desc->payload_len < ETH_HLEN) {
 +						dev_kfree_skb_any(skb);
@@ -1638,17 +1673,17 @@ index 0000000000..23a8b69fb1
 +		return false;
 +	}
 +
-+	owner = nss_core_get(NSS_SKB_CB(skb)->core_id);
++	owner = nss_core_get(owner_id);
 +	if (tx) {
 +		buf_size = skb_end_pointer(skb) - skb->head;
-+		dma_unmap_single(owner ? owner->dev : core->dev,
-+				 NSS_SKB_CB(skb)->dma, buf_size,
-+				 DMA_BIDIRECTIONAL);
++		dma_unmap_single(owner ? owner->dev : core->dev, dma,
++				 buf_size, DMA_BIDIRECTIONAL);
 +	} else {
 +		buf_size = NSS_EMPTY_BUFFER_ALLOC;
-+		dma_unmap_single(owner ? owner->dev : core->dev, desc->buffer,
++		dma_unmap_single(owner ? owner->dev : core->dev, dma,
 +				 buf_size, DMA_FROM_DEVICE);
 +	}
++	memset(skb->cb, 0, sizeof(skb->cb));
 +
 +	if (end > buf_size || desc->payload_len < sizeof(struct iphdr)) {
 +		dev_kfree_skb_any(skb);
@@ -1660,15 +1695,42 @@ index 0000000000..23a8b69fb1
 +	skb_set_tail_pointer(skb, skb->len);
 +	skb_reset_mac_header(skb);
 +	skb_reset_network_header(skb);
++	skb->mac_len = 0;
 +	ver = ip_hdr(skb)->version;
 +
-+	if (ver != IPVERSION && ver != 6) {
++	if (ver == IPVERSION) {
++		u16 ip_len = ntohs(ip_hdr(skb)->tot_len);
++
++		if (ip_len < sizeof(struct iphdr) || ip_len > skb->len) {
++			dev_kfree_skb_any(skb);
++			return true;
++		}
++		if (ip_len < skb->len)
++			skb_trim(skb, ip_len);
++	} else if (ver == 6) {
++		u32 ip_len;
++
++		if (skb->len < sizeof(struct ipv6hdr)) {
++			dev_kfree_skb_any(skb);
++			return true;
++		}
++		ip_len = sizeof(struct ipv6hdr) +
++			 ntohs(ipv6_hdr(skb)->payload_len);
++		if (ipv6_hdr(skb)->payload_len) {
++			if (ip_len > skb->len) {
++				dev_kfree_skb_any(skb);
++				return true;
++			}
++			if (ip_len < skb->len)
++				skb_trim(skb, ip_len);
++		}
++	} else {
 +		dev_kfree_skb_any(skb);
 +		return true;
 +	}
 +
 +	skb->protocol = (ver == IPVERSION) ? htons(ETH_P_IP) : htons(ETH_P_IPV6);
-+	skb->ip_summed = CHECKSUM_UNNECESSARY;
++	skb->ip_summed = CHECKSUM_NONE;
 +
 +	if (is_inner) {
 +		struct net_device *xdev;
@@ -1861,32 +1923,34 @@ index 0000000000..23a8b69fb1
 +	struct flowi fl = {};
 +	int i;
 +
-+	/* Select the direction going OUT toward xfrm0 (to be encapsulated). */
-+	if (nss_ipsec_owns(reply_ifindex))
++	/* Select the conntrack tuple arriving FROM xfrm0 and invert it to get
++	 * the exact post-NAT (src, dst) going OUT toward xfrm0 / Core 1 inner_if.
++	 */
++	if (nss_ipsec_owns(orig_ifindex))
 +		t = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
-+	else if (nss_ipsec_owns(orig_ifindex))
++	else if (nss_ipsec_owns(reply_ifindex))
 +		t = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
 +	else
 +		return false;
 +
 +	memset(ft, 0, sizeof(*ft));
 +	ft->protocol = protocol;
-+	ft->src_port = ntohs(t->src.u.all);
-+	ft->dst_port = ntohs(t->dst.u.all);
++	ft->src_port = ntohs(t->dst.u.all);
++	ft->dst_port = ntohs(t->src.u.all);
 +
 +	if (!v6) {
 +		struct rtable *rt;
 +
 +		ft->ip_ver = IPVERSION;
-+		ft->src_ip[0] = ntohl(t->src.u3.ip);
-+		ft->dest_ip[0] = ntohl(t->dst.u3.ip);
++		ft->src_ip[0] = ntohl(t->dst.u3.ip);
++		ft->dest_ip[0] = ntohl(t->src.u3.ip);
 +
-+		fl.u.ip4.saddr = t->src.u3.ip;
-+		fl.u.ip4.daddr = t->dst.u3.ip;
++		fl.u.ip4.saddr = t->dst.u3.ip;
++		fl.u.ip4.daddr = t->src.u3.ip;
 +		fl.u.ip4.flowi4_proto = protocol;
 +		fl.u.ip4.flowi4_oif = READ_ONCE(nss_ipsec.xfrm_ifindex);
 +
-+		rt = ip_route_output(&init_net, t->dst.u3.ip, t->src.u3.ip,
++		rt = ip_route_output(&init_net, t->src.u3.ip, t->dst.u3.ip,
 +				     0, fl.u.ip4.flowi4_oif,
 +				     RT_SCOPE_UNIVERSE);
 +		if (IS_ERR(rt))
@@ -1895,12 +1959,12 @@ index 0000000000..23a8b69fb1
 +	} else {
 +		ft->ip_ver = 6;
 +		for (i = 0; i < 4; i++) {
-+			ft->src_ip[i] = ntohl(t->src.u3.ip6[i]);
-+			ft->dest_ip[i] = ntohl(t->dst.u3.ip6[i]);
++			ft->src_ip[i] = ntohl(t->dst.u3.ip6[i]);
++			ft->dest_ip[i] = ntohl(t->src.u3.ip6[i]);
 +		}
 +
-+		fl.u.ip6.saddr = t->src.u3.in6;
-+		fl.u.ip6.daddr = t->dst.u3.in6;
++		fl.u.ip6.saddr = t->dst.u3.in6;
++		fl.u.ip6.daddr = t->src.u3.in6;
 +		fl.u.ip6.flowi6_proto = protocol;
 +		fl.u.ip6.flowi6_oif = READ_ONCE(nss_ipsec.xfrm_ifindex);
 +

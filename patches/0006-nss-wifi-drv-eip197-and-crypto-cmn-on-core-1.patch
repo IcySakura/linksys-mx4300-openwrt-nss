@@ -7,11 +7,11 @@ Add the MX4300 EIP-197 DT node (0x39880000, crypto clocks) and implement EIP-197
 ---
  package/kernel/nss-wifi-drv/src/Makefile      |    6 +-
  package/kernel/nss-wifi-drv/src/nss_core.c    |   23 +-
- package/kernel/nss-wifi-drv/src/nss_crypto.c  | 1232 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_crypto.c  | 1233 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_crypto.h  |   60 +
  package/kernel/nss-wifi-drv/src/nss_ring.c    |    2 +
  .../linux/qualcommax/dts/ipq8174-mx4300.dts   |   13 +
- 6 files changed, 1332 insertions(+), 4 deletions(-)
+ 6 files changed, 1333 insertions(+), 4 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_crypto.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_crypto.h
 
@@ -103,10 +103,10 @@ index aa95a7a5ab..3ff8978e3d 100644
  				    &nss_wifili_fops);
 diff --git a/package/kernel/nss-wifi-drv/src/nss_crypto.c b/package/kernel/nss-wifi-drv/src/nss_crypto.c
 new file mode 100644
-index 0000000000..d43deef0e2
+index 0000000000..837926744b
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_crypto.c
-@@ -0,0 +1,1232 @@
+@@ -0,0 +1,1233 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* EIP-197 hardware initialization and Core 1 nss_crypto_cmn management.
 + *
@@ -260,8 +260,7 @@ index 0000000000..d43deef0e2
 +
 +/* Hardware init register values from IPQ807x EIP-197 HAL. */
 +#define EIP197_HIA_RST			BIT(31)
-+#define EIP197_DFE_RST_DONE		0x4f000
-+#define EIP197_DSE_RST_DONE		0x0f000
++#define EIP197_DXE_IDLE_MASK		0x0f000
 +#define EIP197_DFE_CFG			0xa7250935
 +#define EIP197_DSE_CFG_RST		(BIT(31) | BIT(15))
 +#define EIP197_DSE_CFG			(BIT(31) | BIT(15) | (0x8 << 8) | 0x10 | 0x7)
@@ -621,9 +620,11 @@ index 0000000000..d43deef0e2
 +
 +static bool eip197_reset_done(void __iomem *base)
 +{
-+	if (ioread32(base + EIP197_HIA_DFE_THR_STAT) != EIP197_DFE_RST_DONE)
++	if ((ioread32(base + EIP197_HIA_DFE_THR_STAT) & EIP197_DXE_IDLE_MASK) !=
++	    EIP197_DXE_IDLE_MASK)
 +		return false;
-+	if (ioread32(base + EIP197_HIA_DSE_THR_STAT) != EIP197_DSE_RST_DONE)
++	if ((ioread32(base + EIP197_HIA_DSE_THR_STAT) & EIP197_DXE_IDLE_MASK) !=
++	    EIP197_DXE_IDLE_MASK)
 +		return false;
 +
 +	iowrite32(0, base + EIP197_HIA_DFE_THR_CTRL);
