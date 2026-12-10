@@ -2,9 +2,9 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=nss-eip-firmware
 PKG_VERSION:=2.5.7
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
-EIP_FW_COMMIT:=0d970dbf0185e3f53709bd803e8a466598023c57
+EIP_FW_COMMIT:=468ddce589b50ba4088e3fa1c5b9511e820ba212
 EIP_FW_URL:=https://raw.githubusercontent.com/qosmio/nss-packages/$(EIP_FW_COMMIT)/firmware/nss-eip-firmware/src
 
 include $(INCLUDE_DIR)/package.mk
@@ -24,41 +24,41 @@ endef
 define Download/eip197-ifpp
   URL:=$(EIP_FW_URL)
   URL_FILE:=ifpp.bin
-  FILE:=nss-eip197-$(PKG_VERSION)-ifpp.bin
-  HASH:=a420599255a35196c5c73f23ea2e892ab83b3675a8ca5b894c63ed711c456aac
+  FILE:=nss-eip197-$(PKG_VERSION)-r$(PKG_RELEASE)-ifpp.bin
+  HASH:=b54763467619d1b12b8a7f38393e9c000bfc6f6fa1aeedb165127b34ce32dd83
 endef
 $(eval $(call Download,eip197-ifpp))
 
 define Download/eip197-ipue
   URL:=$(EIP_FW_URL)
   URL_FILE:=ipue.bin
-  FILE:=nss-eip197-$(PKG_VERSION)-ipue.bin
-  HASH:=ee25a17e009e53a91f3e0a573149e7d4eaf55250859a2ec998ef333e7a0b26cc
+  FILE:=nss-eip197-$(PKG_VERSION)-r$(PKG_RELEASE)-ipue.bin
+  HASH:=6123cfd89c83e2fd08b676a7263452a1364212c3d74221f9fcc48084756fcb01
 endef
 $(eval $(call Download,eip197-ipue))
 
 define Download/eip197-ofpp
   URL:=$(EIP_FW_URL)
   URL_FILE:=ofpp.bin
-  FILE:=nss-eip197-$(PKG_VERSION)-ofpp.bin
-  HASH:=4f295aa2c13cf09441cc8828aef7e8a903972695c095145976b640fc45b012b2
+  FILE:=nss-eip197-$(PKG_VERSION)-r$(PKG_RELEASE)-ofpp.bin
+  HASH:=036429af1644fcce6289309060b02eb04579895336f6053b20a1d4a489cc6768
 endef
 $(eval $(call Download,eip197-ofpp))
 
 define Download/eip197-opue
   URL:=$(EIP_FW_URL)
   URL_FILE:=opue.bin
-  FILE:=nss-eip197-$(PKG_VERSION)-opue.bin
-  HASH:=39d19b323161e0def2aa8ac166d691e61ff43ddf337bfd4426c83318daf01ed9
+  FILE:=nss-eip197-$(PKG_VERSION)-r$(PKG_RELEASE)-opue.bin
+  HASH:=7841584922e66b8a01e448f3616c091422c6fdedf2d5d6f132d9277c78af7060
 endef
 $(eval $(call Download,eip197-opue))
 
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
-	$(CP) $(DL_DIR)/nss-eip197-$(PKG_VERSION)-ifpp.bin $(PKG_BUILD_DIR)/ifpp.bin
-	$(CP) $(DL_DIR)/nss-eip197-$(PKG_VERSION)-ipue.bin $(PKG_BUILD_DIR)/ipue.bin
-	$(CP) $(DL_DIR)/nss-eip197-$(PKG_VERSION)-ofpp.bin $(PKG_BUILD_DIR)/ofpp.bin
-	$(CP) $(DL_DIR)/nss-eip197-$(PKG_VERSION)-opue.bin $(PKG_BUILD_DIR)/opue.bin
+	$(CP) $(DL_DIR)/nss-eip197-$(PKG_VERSION)-r$(PKG_RELEASE)-ifpp.bin $(PKG_BUILD_DIR)/ifpp.bin
+	$(CP) $(DL_DIR)/nss-eip197-$(PKG_VERSION)-r$(PKG_RELEASE)-ipue.bin $(PKG_BUILD_DIR)/ipue.bin
+	$(CP) $(DL_DIR)/nss-eip197-$(PKG_VERSION)-r$(PKG_RELEASE)-ofpp.bin $(PKG_BUILD_DIR)/ofpp.bin
+	$(CP) $(DL_DIR)/nss-eip197-$(PKG_VERSION)-r$(PKG_RELEASE)-opue.bin $(PKG_BUILD_DIR)/opue.bin
 endef
 
 define Build/Compile
