@@ -1,0 +1,9 @@
+#!/bin/sh
+# Keep the scoped IPv6 default route for the VPN ULA subnet in sync when
+# wan6 or the VPN XFRM interface comes up or updates.
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+case "$INTERFACE" in
+	wan|wan6|vpn|xfrm0)
+		/usr/sbin/mx4300-ikev2 sync-route >/dev/null 2>&1 || true
+		;;
+esac

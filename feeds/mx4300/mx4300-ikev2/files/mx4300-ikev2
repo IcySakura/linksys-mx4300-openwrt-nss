@@ -915,11 +915,13 @@ EOF
 			cat <<EOF
                 </dict>
                 <key>DeadPeerDetectionRate</key>
-                <string>Medium</string>
+                <string>Low</string>
                 <key>DisableMOBIKE</key>
                 <integer>0</integer>
                 <key>DisableRedirect</key>
                 <integer>1</integer>
+                <key>DisconnectOnIdle</key>
+                <integer>0</integer>
                 <key>EnableCertificateRevocationCheck</key>
                 <integer>0</integer>
                 <key>EnablePFS</key>
@@ -969,7 +971,7 @@ EOF
                 <key>RemoteIdentifier</key>
                 <string>$x_host</string>
 EOF
-			if [ "$kind" = "split" ] && [ "$m_ondemand" != "off" ]; then
+			if [ "$m_ondemand" != "off" ]; then
 				cat <<EOF
                 <key>OnDemandEnabled</key>
                 <integer>1</integer>
@@ -1194,7 +1196,7 @@ cmd_apply() {
 	prune_history
 	rekey_ike=$(uci_get rekey_ike '24h')
 	rekey_child=$(uci_get rekey_child '8h')
-	dpd_delay=$(uci_get dpd_delay '30s')
+	dpd_delay=$(uci_get dpd_delay '60s')
 	if_id=$(uci_get if_id '1')
 	log_level=$(uci_get log_level '1')
 
@@ -1629,6 +1631,38 @@ EOF
 			/etc/init.d/swanctl start >/dev/null 2>&1 || true
 		fi
 	fi
+
+	sync_ipv6_route
+}
+
+sync_ipv6_route() {
+	local enabled allow_wan vpn_ip6 pool_v6 v6_subnet gw dev
+	enabled=$(uci_get enabled 0)
+	allow_wan=$(uci_get allow_wan 1)
+	vpn_ip6=$(uci_get vpn_ip6 '')
+	pool_v6=$(uci_get pool_v6 '')
+	[ "$enabled" = "1" ] && [ "$allow_wan" = "1" ] || return 0
+	[ -n "$vpn_ip6" ] || [ -n "$pool_v6" ] || return 0
+
+	v6_subnet=$(ip -6 route show dev xfrm0 proto kernel 2>/dev/null | awk '$1 !~ /^fe80:/ && $1 ~ /\// {print $1; exit}')
+	[ -n "$v6_subnet" ] || return 0
+
+	set -- $(ip -6 route show default 2>/dev/null | awk '
+		{
+			g=""; d=""
+			for (i=1; i<=NF; i++) {
+				if ($i == "via" && i < NF) g=$(i+1)
+				if ($i == "dev" && i < NF) d=$(i+1)
+			}
+			if (g != "" && d != "" && d != "xfrm0" && d != "lo") {
+				print g, d; exit
+			}
+		}')
+	gw="${1:-}"
+	dev="${2:-}"
+	[ -n "$gw" ] && [ -n "$dev" ] || return 0
+
+	ip -6 route replace default from "$v6_subnet" via "$gw" dev "$dev" metric 512 2>/dev/null || true
 }
 
 parse_sas_tsv() {
@@ -2051,8 +2085,11 @@ case "${1:-}" in
 	apply)
 		cmd_apply
 		;;
+	sync-route)
+		sync_ipv6_route
+		;;
 	*)
-		printf 'Usage: %s {status|init-pki|reissue-server|issue|revoke|delete|disconnect|export|hw-offload|clear-history|apply}\n' "$0" >&2
+		printf 'Usage: %s {status|init-pki|reissue-server|issue|revoke|delete|disconnect|export|hw-offload|clear-history|apply|sync-route}\n' "$0" >&2
 		exit 1
 		;;
 esac

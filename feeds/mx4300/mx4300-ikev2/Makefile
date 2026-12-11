@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mx4300-ikev2
 PKG_VERSION:=1
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=Myles Liu <lyx981mike@gmail.com>
 PKG_ARCH:=all
@@ -38,11 +38,12 @@ define Build/Compile
 endef
 
 define Package/mx4300-ikev2/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/usr/libexec $(1)/etc/init.d $(1)/etc/config
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/usr/libexec $(1)/etc/init.d $(1)/etc/config $(1)/etc/hotplug.d/iface
 	$(INSTALL_BIN) ./files/mx4300-ikev2 $(1)/usr/sbin/mx4300-ikev2
 	$(INSTALL_BIN) ./files/mx4300-ikev2-updown $(1)/usr/libexec/mx4300-ikev2-updown
 	$(INSTALL_BIN) ./files/mx4300-ikev2.init $(1)/etc/init.d/mx4300-ikev2
 	$(INSTALL_CONF) ./files/mx4300-ikev2.config $(1)/etc/config/mx4300-ikev2
+	$(INSTALL_DATA) ./files/mx4300-ikev2.hotplug $(1)/etc/hotplug.d/iface/96-mx4300-ikev2
 endef
 
 $(eval $(call BuildPackage,mx4300-ikev2))
