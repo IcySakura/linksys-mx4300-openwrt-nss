@@ -9,14 +9,14 @@ Subject: [PATCH] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM and
  .../kernel/nss-wifi-drv/files/nss-wifi.init   |   11 +
  package/kernel/nss-wifi-drv/src/Makefile      |    6 +-
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
- package/kernel/nss-wifi-drv/src/nss_flow.c    |   45 +-
- package/kernel/nss-wifi-drv/src/nss_fw.h      |    5 +
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2239 +++++++++++++++++
- package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   41 +
+ package/kernel/nss-wifi-drv/src/nss_flow.c    |   48 +-
+ package/kernel/nss-wifi-drv/src/nss_fw.h      |   19 +-
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2309 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   45 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
  .../linux/qualcommax/ipq807x/config-default   |    1 +
- 11 files changed, 2397 insertions(+), 17 deletions(-)
+ 11 files changed, 2482 insertions(+), 23 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -185,7 +185,7 @@ index 3ff8978e3d..d422512cde 100644
  	nss_wifili_me_exit();
  	nss_mesh_exit();
 diff --git a/package/kernel/nss-wifi-drv/src/nss_flow.c b/package/kernel/nss-wifi-drv/src/nss_flow.c
-index 024394658f..f811ae2b8c 100644
+index 024394658f..6b184c82b0 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_flow.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_flow.c
 @@ -37,6 +37,7 @@
@@ -259,12 +259,13 @@ index 024394658f..f811ae2b8c 100644
  	if (!e->installed)
  		return;
  
-@@ -1075,6 +1102,19 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
+@@ -1075,6 +1102,20 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
  		goto drop;
  	}
  
-+	if (nss_ipsec_owns(e->dir[FLOW_OFFLOAD_DIR_ORIGINAL].ifindex) ||
-+	    nss_ipsec_owns(e->dir[FLOW_OFFLOAD_DIR_REPLY].ifindex)) {
++	if (!e->ipsec &&
++	    (nss_ipsec_owns(e->dir[FLOW_OFFLOAD_DIR_ORIGINAL].ifindex) ||
++	     nss_ipsec_owns(e->dir[FLOW_OFFLOAD_DIR_REPLY].ifindex))) {
 +		ret = nss_ipsec_flow_add(e->flow, flow->ct, e->v6, e->protocol,
 +					 e->dir[FLOW_OFFLOAD_DIR_ORIGINAL].ifindex,
 +					 e->dir[FLOW_OFFLOAD_DIR_REPLY].ifindex);
@@ -279,7 +280,22 @@ index 024394658f..f811ae2b8c 100644
  	ret = e->v6 ? nss_flow_send_v6(core, e, flow->ct, &fw_err) :
  		      nss_flow_send_v4(core, e, flow->ct, &fw_err);
  	if (ret) {
-@@ -1559,7 +1599,8 @@ static int nss_flow_indr_cb(struct net_device *dev, struct Qdisc *sch,
+@@ -1291,12 +1332,14 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+ 		    (m4->msg.conn_stats.reason != NSS_IPV4_RULE_SYNC_REASON_FLUSH &&
+ 		     m4->msg.conn_stats.reason != NSS_IPV4_RULE_SYNC_REASON_EVICT))
+ 			return;
++		nss_ipsec_outer_evict_v4(&m4->msg.conn_stats);
+ 	} else if (iface == NSS_INTERFACE_IPV6) {
+ 		if (ncm->type != NSS_IPV6_RX_CONN_STATS_SYNC_MSG ||
+ 		    len < offsetofend(struct nss_ipv6_msg, msg.conn_stats) ||
+ 		    (m6->msg.conn_stats.reason != NSS_IPV6_RULE_SYNC_REASON_FLUSH &&
+ 		     m6->msg.conn_stats.reason != NSS_IPV6_RULE_SYNC_REASON_EVICT))
+ 			return;
++		nss_ipsec_outer_evict_v6(&m6->msg.conn_stats);
+ 	} else {
+ 		return;
+ 	}
+@@ -1559,7 +1602,8 @@ static int nss_flow_indr_cb(struct net_device *dev, struct Qdisc *sch,
  			    void *type_data, void *data,
  			    void (*cleanup)(struct flow_block_cb *block_cb))
  {
@@ -290,7 +306,7 @@ index 024394658f..f811ae2b8c 100644
  
  	return nss_flow_block(dev, type_data, sch, data, cleanup);
 diff --git a/package/kernel/nss-wifi-drv/src/nss_fw.h b/package/kernel/nss-wifi-drv/src/nss_fw.h
-index 1b3759bd42..543d930838 100644
+index 1b3759bd42..6c780b79ed 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_fw.h
 +++ b/package/kernel/nss-wifi-drv/src/nss_fw.h
 @@ -66,6 +66,11 @@ enum nss_dynamic_interface_type {
@@ -305,12 +321,40 @@ index 1b3759bd42..543d930838 100644
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFILI_EXTERNAL0 = 61,
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFILI_EXTERNAL1 = 62,
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
+@@ -163,9 +168,10 @@ struct nss_accel_mode_cfg {
+ #define NSS_IPV4_RULE_SYNC_REASON_EVICT		2
+ #define NSS_IPV4_DR_NO_CONNECTION_ENTRY_ERROR	5
+ 
+-#define NSS_IPV4_RULE_CREATE_FLAG_NO_SEQ_CHECK	0x01
+-#define NSS_IPV4_RULE_CREATE_FLAG_BRIDGE_FLOW	0x02
+-#define NSS_IPV4_RULE_CREATE_FLAG_ROUTED	0x04
++#define NSS_IPV4_RULE_CREATE_FLAG_NO_SEQ_CHECK		0x01
++#define NSS_IPV4_RULE_CREATE_FLAG_BRIDGE_FLOW		0x02
++#define NSS_IPV4_RULE_CREATE_FLAG_ROUTED		0x04
++#define NSS_IPV4_RULE_CREATE_FLAG_ICMP_NO_CME_FLUSH	0x20
+ 
+ #define NSS_IPV4_RULE_CREATE_CONN_VALID		0x001
+ #define NSS_IPV4_RULE_CREATE_TCP_VALID		0x002
+@@ -195,9 +201,10 @@ struct nss_accel_mode_cfg {
+ #define NSS_IPV6_RULE_SYNC_REASON_EVICT		2
+ #define NSS_IPV6_DR_NO_CONNECTION_ENTRY_ERROR	5
+ 
+-#define NSS_IPV6_RULE_CREATE_FLAG_NO_SEQ_CHECK	0x01
+-#define NSS_IPV6_RULE_CREATE_FLAG_BRIDGE_FLOW	0x02
+-#define NSS_IPV6_RULE_CREATE_FLAG_ROUTED	0x04
++#define NSS_IPV6_RULE_CREATE_FLAG_NO_SEQ_CHECK		0x01
++#define NSS_IPV6_RULE_CREATE_FLAG_BRIDGE_FLOW		0x02
++#define NSS_IPV6_RULE_CREATE_FLAG_ROUTED		0x04
++#define NSS_IPV6_RULE_CREATE_FLAG_ICMP_NO_CME_FLUSH	0x20
+ 
+ #define NSS_IPV6_RULE_CREATE_CONN_VALID		0x001
+ #define NSS_IPV6_RULE_CREATE_TCP_VALID		0x002
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..17b2973573
+index 0000000000..20f8779b39
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,2239 @@
+@@ -0,0 +1,2309 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -392,6 +436,8 @@ index 0000000000..17b2973573
 +#define NSS_IPSEC_CMN_MDATA_VERSION	0x01
 +#define NSS_IPSEC_CMN_MDATA_MAGIC	0x8893
 +#define NSS_IPSEC_CMN_MDATA_ORIGIN_HOST	0x01
++
++#define NSS_IPSEC_CMN_MSG_ERROR_FLOW_DUP 8
 +
 +#define NSS_IPSEC_TX_HEADROOM		192
 +#define NSS_IPSEC_TX_TAILROOM		128
@@ -559,6 +605,7 @@ index 0000000000..17b2973573
 +
 +struct nss_ipsec_outer_rule {
 +	struct list_head node;
++	struct rcu_head rcu;
 +	u8 ip_ver;
 +	u8 protocol;
 +	u16 local_port;
@@ -968,14 +1015,15 @@ index 0000000000..17b2973573
 +		c->conn_rule.flow_interface_num = nss_ipsec.outer_if_c1;
 +		c->conn_rule.return_interface_num = wan_ifnum;
 +		c->conn_rule.flow_mtu = U16_MAX;
-+		c->conn_rule.return_mtu = wan_mtu;
++		c->conn_rule.return_mtu = min_t(u32, wan_mtu, dst_mtu(&rt->dst));
 +		c->nexthop_rule.flow_nexthop = nss_ipsec.outer_if_c1;
 +		c->nexthop_rule.return_nexthop = wan_ifnum;
 +		c->vlan_primary_rule.ingress_vlan_tag = 0xfff;
 +		c->vlan_primary_rule.egress_vlan_tag = 0xfff;
 +		c->vlan_secondary_rule.ingress_vlan_tag = 0xfff;
 +		c->vlan_secondary_rule.egress_vlan_tag = 0xfff;
-+		c->rule_flags = NSS_IPV4_RULE_CREATE_FLAG_ROUTED;
++		c->rule_flags = NSS_IPV4_RULE_CREATE_FLAG_ROUTED |
++				NSS_IPV4_RULE_CREATE_FLAG_ICMP_NO_CME_FLUSH;
 +		c->valid_flags = NSS_IPV4_RULE_CREATE_CONN_VALID |
 +				 NSS_IPV4_RULE_CREATE_QOS_VALID |
 +				 NSS_IPV4_RULE_CREATE_NEXTHOP_VALID;
@@ -988,7 +1036,7 @@ index 0000000000..17b2973573
 +				   offsetof(struct nss_ipv4_msg, msg) +
 +				   sizeof(*c));
 +		if (!ret) {
-+			r->installed = true;
++			WRITE_ONCE(r->installed, true);
 +			nss_ipsec.outer_rules_pushed++;
 +		}
 +		return ret;
@@ -1045,14 +1093,15 @@ index 0000000000..17b2973573
 +		c->conn_rule.flow_interface_num = nss_ipsec.outer_if_c1;
 +		c->conn_rule.return_interface_num = wan_ifnum;
 +		c->conn_rule.flow_mtu = U16_MAX;
-+		c->conn_rule.return_mtu = wan_mtu;
++		c->conn_rule.return_mtu = min_t(u32, wan_mtu, dst_mtu(dst));
 +		c->nexthop_rule.flow_nexthop = nss_ipsec.outer_if_c1;
 +		c->nexthop_rule.return_nexthop = wan_ifnum;
 +		c->vlan_primary_rule.ingress_vlan_tag = 0xfff;
 +		c->vlan_primary_rule.egress_vlan_tag = 0xfff;
 +		c->vlan_secondary_rule.ingress_vlan_tag = 0xfff;
 +		c->vlan_secondary_rule.egress_vlan_tag = 0xfff;
-+		c->rule_flags = NSS_IPV6_RULE_CREATE_FLAG_ROUTED;
++		c->rule_flags = NSS_IPV6_RULE_CREATE_FLAG_ROUTED |
++				NSS_IPV6_RULE_CREATE_FLAG_ICMP_NO_CME_FLUSH;
 +		c->valid_flags = NSS_IPV6_RULE_CREATE_CONN_VALID |
 +				 NSS_IPV6_RULE_CREATE_QOS_VALID |
 +				 NSS_IPV6_RULE_CREATE_NEXTHOP_VALID;
@@ -1065,7 +1114,7 @@ index 0000000000..17b2973573
 +				   offsetof(struct nss_ipv6_msg, msg) +
 +				   sizeof(*c));
 +		if (!ret) {
-+			r->installed = true;
++			WRITE_ONCE(r->installed, true);
 +			nss_ipsec.outer_rules_pushed++;
 +		}
 +		return ret;
@@ -1076,8 +1125,8 @@ index 0000000000..17b2973573
 +{
 +	struct nss_core *core0 = nss_core_get(0);
 +
-+	if (!r->installed || !core0 || !READ_ONCE(core0->running)) {
-+		r->installed = false;
++	if (!READ_ONCE(r->installed) || !core0 || !READ_ONCE(core0->running)) {
++		WRITE_ONCE(r->installed, false);
 +		return;
 +	}
 +
@@ -1117,7 +1166,53 @@ index 0000000000..17b2973573
 +		}
 +	}
 +
-+	r->installed = false;
++	WRITE_ONCE(r->installed, false);
++}
++
++void nss_ipsec_outer_evict_v4(const struct nss_ipv4_conn_sync *s)
++{
++	struct nss_ipsec_outer_rule *r;
++
++	if (!READ_ONCE(nss_ipsec.ready))
++		return;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(r, &nss_ipsec.outer_rules, node) {
++		if (r->ip_ver == IPVERSION &&
++		    r->protocol == s->protocol &&
++		    r->local_ip[0] == s->flow_ip &&
++		    r->remote_ip[0] == s->return_ip &&
++		    r->local_port == s->flow_ident &&
++		    r->remote_port == s->return_ident) {
++			WRITE_ONCE(r->installed, false);
++			schedule_work(&nss_ipsec.sync_work);
++			break;
++		}
++	}
++	rcu_read_unlock();
++}
++
++void nss_ipsec_outer_evict_v6(const struct nss_ipv6_conn_sync *s)
++{
++	struct nss_ipsec_outer_rule *r;
++
++	if (!READ_ONCE(nss_ipsec.ready))
++		return;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(r, &nss_ipsec.outer_rules, node) {
++		if (r->ip_ver == 6 &&
++		    r->protocol == s->protocol &&
++		    r->local_port == s->flow_ident &&
++		    r->remote_port == s->return_ident &&
++		    !memcmp(r->local_ip, s->flow_ip, sizeof(r->local_ip)) &&
++		    !memcmp(r->remote_ip, s->return_ip, sizeof(r->remote_ip))) {
++			WRITE_ONCE(r->installed, false);
++			schedule_work(&nss_ipsec.sync_work);
++			break;
++		}
++	}
++	rcu_read_unlock();
 +}
 +
 +static struct nss_ipsec_outer_rule *
@@ -1147,7 +1242,7 @@ index 0000000000..17b2973573
 +		    !memcmp(r->local_ip, local_ip, sizeof(local_ip)) &&
 +		    !memcmp(r->remote_ip, remote_ip, sizeof(remote_ip))) {
 +			r->ref++;
-+			if (!r->installed)
++			if (!READ_ONCE(r->installed))
 +				nss_ipsec_outer_push(r);
 +			return r;
 +		}
@@ -1164,7 +1259,7 @@ index 0000000000..17b2973573
 +	memcpy(r->local_ip, local_ip, sizeof(local_ip));
 +	memcpy(r->remote_ip, remote_ip, sizeof(remote_ip));
 +	r->ref = 1;
-+	list_add_tail(&r->node, &nss_ipsec.outer_rules);
++	list_add_tail_rcu(&r->node, &nss_ipsec.outer_rules);
 +	nss_ipsec_outer_push(r);
 +
 +	return r;
@@ -1176,8 +1271,8 @@ index 0000000000..17b2973573
 +		return;
 +
 +	nss_ipsec_outer_pull(r);
-+	list_del(&r->node);
-+	kfree(r);
++	list_del_rcu(&r->node);
++	kfree_rcu(r, rcu);
 +}
 +
 +static int nss_ipsec_sa_install(const struct nss_ipsec_sa_spec *spec)
@@ -1361,7 +1456,7 @@ index 0000000000..17b2973573
 +			if (sa->decap == w.specs[i].decap &&
 +			    nss_ipsec_sa_match(&sa->tuple, &w.specs[i].tuple)) {
 +				sa->seen = true;
-+				if (sa->outer && !sa->outer->installed)
++				if (sa->outer && !READ_ONCE(sa->outer->installed))
 +					nss_ipsec_outer_push(sa->outer);
 +				found = true;
 +				break;
@@ -2106,10 +2201,6 @@ index 0000000000..17b2973573
 +	if (!nss_ipsec.ready || !nss_ipsec.core || !nss_ipsec.core->running)
 +		return -ENODEV;
 +
-+	list_for_each_entry_safe(old, tmp, &nss_ipsec.flows, node)
-+		if (old->key == key)
-+			nss_ipsec_inner_flow_remove_locked(old);
-+
 +	f = kzalloc(sizeof(*f), GFP_KERNEL);
 +	m = kzalloc(sizeof(*m), GFP_KERNEL);
 +	if (!f || !m) {
@@ -2124,6 +2215,13 @@ index 0000000000..17b2973573
 +		return -ENOENT;
 +	}
 +
++	list_for_each_entry_safe(old, tmp, &nss_ipsec.flows, node) {
++		if (old->key == key ||
++		    !memcmp(&old->flow_tuple, &f->flow_tuple,
++			    sizeof(f->flow_tuple)))
++			nss_ipsec_inner_flow_remove_locked(old);
++	}
++
 +	f->key = key;
 +	m->msg.flow.flow_tuple = f->flow_tuple;
 +	m->msg.flow.sa_tuple = f->sa_tuple;
@@ -2131,6 +2229,20 @@ index 0000000000..17b2973573
 +	ret = nss_ipsec_msg_send(nss_ipsec.core, nss_ipsec.inner_if,
 +				 NSS_IPSEC_CMN_MSG_FLOW_CREATE, m,
 +				 sizeof(m->msg.flow));
++	if (ret && m->cm.error == NSS_IPSEC_CMN_MSG_ERROR_FLOW_DUP) {
++		memset(m, 0, sizeof(*m));
++		m->msg.flow.flow_tuple = f->flow_tuple;
++		m->msg.flow.sa_tuple = f->sa_tuple;
++		nss_ipsec_msg_send(nss_ipsec.core, nss_ipsec.inner_if,
++				   NSS_IPSEC_CMN_MSG_FLOW_DESTROY, m,
++				   sizeof(m->msg.flow));
++		memset(m, 0, sizeof(*m));
++		m->msg.flow.flow_tuple = f->flow_tuple;
++		m->msg.flow.sa_tuple = f->sa_tuple;
++		ret = nss_ipsec_msg_send(nss_ipsec.core, nss_ipsec.inner_if,
++					 NSS_IPSEC_CMN_MSG_FLOW_CREATE, m,
++					 sizeof(m->msg.flow));
++	}
 +	if (ret) {
 +		dev_warn_ratelimited(nss_ipsec.core->dev,
 +				     "ipsec: inner FLOW_CREATE v%u proto %u failed: %d (err %u)\n",
@@ -2492,7 +2604,7 @@ index 0000000000..17b2973573
 +	list_for_each_entry(r, &nss_ipsec.outer_rules, node)
 +		seq_printf(s, "outer v%u proto %u ports %u->%u ref %u installed %u\n",
 +			   r->ip_ver, r->protocol, r->local_port,
-+			   r->remote_port, r->ref, r->installed);
++			   r->remote_port, r->ref, READ_ONCE(r->installed));
 +}
 +
 +int nss_ipsec_init(void)
@@ -2544,6 +2656,8 @@ index 0000000000..17b2973573
 +int nss_ipsec_flow_add(unsigned long key, struct nf_conn *ct, bool v6,
 +		       u8 protocol, int orig_ifindex, int reply_ifindex) { return 0; }
 +void nss_ipsec_flow_del(unsigned long key) {}
++void nss_ipsec_outer_evict_v4(const struct nss_ipv4_conn_sync *s) {}
++void nss_ipsec_outer_evict_v6(const struct nss_ipv6_conn_sync *s) {}
 +void nss_ipsec_print(struct seq_file *s)
 +{
 +	seq_puts(s, "unavailable: kernel built without CONFIG_XFRM\n");
@@ -2552,10 +2666,10 @@ index 0000000000..17b2973573
 +#endif /* CONFIG_XFRM */
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.h b/package/kernel/nss-wifi-drv/src/nss_ipsec.h
 new file mode 100644
-index 0000000000..e706616ad3
+index 0000000000..50d8b796a6
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,45 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C). */
 +
@@ -2569,6 +2683,8 @@ index 0000000000..e706616ad3
 +
 +struct nss_core;
 +struct nss_cmn_msg;
++struct nss_ipv4_conn_sync;
++struct nss_ipv6_conn_sync;
 +struct n2h_descriptor;
 +struct nf_conn;
 +struct napi_struct;
@@ -2594,6 +2710,8 @@ index 0000000000..e706616ad3
 +int nss_ipsec_flow_add(unsigned long key, struct nf_conn *ct, bool v6,
 +		       u8 protocol, int orig_ifindex, int reply_ifindex);
 +void nss_ipsec_flow_del(unsigned long key);
++void nss_ipsec_outer_evict_v4(const struct nss_ipv4_conn_sync *s);
++void nss_ipsec_outer_evict_v6(const struct nss_ipv6_conn_sync *s);
 +void nss_ipsec_print(struct seq_file *s);
 +
 +#endif /* __NSS_IPSEC_H */
