@@ -11,11 +11,12 @@ Subject: [PATCH] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM and
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
  package/kernel/nss-wifi-drv/src/nss_flow.c    |   45 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |    5 +
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2119 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2239 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   41 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
- 10 files changed, 2276 insertions(+), 17 deletions(-)
+ .../linux/qualcommax/ipq807x/config-default   |    1 +
+ 11 files changed, 2397 insertions(+), 17 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -306,10 +307,10 @@ index 1b3759bd42..543d930838 100644
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..ec1b986192
+index 0000000000..17b2973573
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,2119 @@
+@@ -0,0 +1,2239 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -623,7 +624,12 @@ index 0000000000..ec1b986192
 +	u32 outer_if_c1;
 +	bool ready;
 +	bool km_registered;
++#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
++	struct nf_hook_ops egress_ops;
++	bool egress_registered;
++#else
 +	bool nf_registered;
++#endif
 +
 +	struct net_device __rcu *xfrm_dev;
 +	int xfrm_ifindex;
@@ -1461,7 +1467,9 @@ index 0000000000..ec1b986192
 +	return false;
 +}
 +
-+static void nss_ipsec_mdata_send_one(struct nss_core *core, struct sk_buff *skb,
++static void nss_ipsec_mdata_send_one(struct nss_core *core,
++				     struct net_device *dev,
++				     struct sk_buff *skb,
 +				     const struct nss_ipsec_cmn_sa_tuple *sa_tuple)
 +{
 +	struct nss_ipsec_cmn_mdata *mdata;
@@ -1520,55 +1528,108 @@ index 0000000000..ec1b986192
 +		return;
 +	}
 +
++	if (dev)
++		dev_sw_netstats_tx_add(dev, 1, data_len);
 +	nss_ipsec.mdata_encap_tx++;
 +}
 +
-+/* Host/slow-path outbound packets leaving xfrm0 are sent through Core 1's
-+ * mdata_inner_if so Core 1 owns 100% of ESP sequence numbers for offloaded SAs.
-+ */
-+static unsigned int nss_ipsec_postrouting(void *priv, struct sk_buff *skb,
-+					  const struct nf_hook_state *state)
++static unsigned int nss_ipsec_xmit_steal(struct sk_buff *skb,
++					 struct net_device *out,
++					 __be16 proto)
 +{
 +	struct nss_core *core = READ_ONCE(nss_ipsec.core);
 +	struct nss_ipsec_cmn_sa_tuple sa_tuple;
-+	struct dst_entry *dst;
++	struct dst_entry *dst = skb_dst(skb);
++	bool dst_owned = false;
 +	struct flowi fl = {};
++	bool found;
 +
 +	if (!READ_ONCE(nss_ipsec.ready) || !core || !READ_ONCE(core->running))
 +		return NF_ACCEPT;
-+	if (!state->out || state->out->ifindex != READ_ONCE(nss_ipsec.xfrm_ifindex))
++	if (!out || out->ifindex != READ_ONCE(nss_ipsec.xfrm_ifindex))
 +		return NF_ACCEPT;
 +
-+	dst = skb_dst(skb);
-+	if (!dst)
-+		return NF_ACCEPT;
++	if (proto == htons(ETH_P_IP)) {
++		const struct iphdr *iph;
++		u16 ip_len;
 +
-+	if (state->pf == NFPROTO_IPV4) {
-+		const struct iphdr *iph = ip_hdr(skb);
++		if (!pskb_may_pull(skb, sizeof(struct iphdr)))
++			return NF_ACCEPT;
++		skb_reset_network_header(skb);
++		iph = ip_hdr(skb);
++		if (iph->version != IPVERSION)
++			return NF_ACCEPT;
++
++		ip_len = ntohs(iph->tot_len);
++		if (!skb_is_gso(skb) && ip_len >= sizeof(struct iphdr) &&
++		    ip_len < skb->len && pskb_trim(skb, ip_len))
++			return NF_ACCEPT;
 +
 +		fl.u.ip4.saddr = iph->saddr;
 +		fl.u.ip4.daddr = iph->daddr;
 +		fl.u.ip4.flowi4_proto = iph->protocol;
-+		fl.u.ip4.flowi4_oif = state->out->ifindex;
-+	} else if (state->pf == NFPROTO_IPV6) {
-+		const struct ipv6hdr *ip6h = ipv6_hdr(skb);
++		fl.u.ip4.flowi4_oif = out->ifindex;
++
++		if (!dst || dst->xfrm || !dst->ops ||
++		    dst->ops->family != AF_INET) {
++			struct rtable *rt;
++
++			rt = ip_route_output(&init_net, iph->daddr, 0, 0,
++					     out->ifindex, RT_SCOPE_UNIVERSE);
++			if (IS_ERR(rt))
++				return NF_ACCEPT;
++			dst = &rt->dst;
++			dst_owned = true;
++		}
++	} else if (proto == htons(ETH_P_IPV6)) {
++		const struct ipv6hdr *ip6h;
++		u32 ip_len;
++
++		if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
++			return NF_ACCEPT;
++		skb_reset_network_header(skb);
++		ip6h = ipv6_hdr(skb);
++		if (ip6h->version != 6)
++			return NF_ACCEPT;
++
++		if (!skb_is_gso(skb) && ip6h->payload_len) {
++			ip_len = sizeof(struct ipv6hdr) +
++				 ntohs(ip6h->payload_len);
++			if (ip_len < skb->len && pskb_trim(skb, ip_len))
++				return NF_ACCEPT;
++		}
 +
 +		fl.u.ip6.saddr = ip6h->saddr;
 +		fl.u.ip6.daddr = ip6h->daddr;
 +		fl.u.ip6.flowi6_proto = ip6h->nexthdr;
-+		fl.u.ip6.flowi6_oif = state->out->ifindex;
++		fl.u.ip6.flowi6_oif = out->ifindex;
++
++		if (!dst || dst->xfrm || !dst->ops ||
++		    dst->ops->family != AF_INET6) {
++			struct flowi6 fl6_rt = {
++				.daddr = ip6h->daddr,
++				.flowi6_oif = out->ifindex,
++			};
++
++			dst = ip6_route_output(&init_net, NULL, &fl6_rt);
++			if (IS_ERR(dst))
++				return NF_ACCEPT;
++			dst_owned = true;
++		}
 +	} else {
 +		return NF_ACCEPT;
 +	}
 +
-+	if (!nss_ipsec_lookup_encap_sa(&fl, dst, &sa_tuple))
++	found = nss_ipsec_lookup_encap_sa(&fl, dst, &sa_tuple);
++	if (dst_owned)
++		dst_release(dst);
++	if (!found)
 +		return NF_ACCEPT;
 +
 +	if (skb_is_gso(skb)) {
 +		struct sk_buff *segs, *seg, *next;
 +
-+		skb->protocol = (state->pf == NFPROTO_IPV4) ?
-+				htons(ETH_P_IP) : htons(ETH_P_IPV6);
++		skb->protocol = proto;
 +		segs = skb_gso_segment(skb, 0);
 +		if (IS_ERR_OR_NULL(segs)) {
 +			nss_ipsec.mdata_encap_drop++;
@@ -1577,13 +1638,32 @@ index 0000000000..ec1b986192
 +		consume_skb(skb);
 +		skb_list_walk_safe(segs, seg, next) {
 +			skb_mark_not_on_list(seg);
-+			nss_ipsec_mdata_send_one(core, seg, &sa_tuple);
++			nss_ipsec_mdata_send_one(core, out, seg, &sa_tuple);
 +		}
 +		return NF_STOLEN;
 +	}
 +
-+	nss_ipsec_mdata_send_one(core, skb, &sa_tuple);
++	nss_ipsec_mdata_send_one(core, out, skb, &sa_tuple);
 +	return NF_STOLEN;
++}
++
++#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
++/* Intercept every packet leaving xfrm0 — local, routed, and software flowtable
++ * fastpath — before xfrmi_xmit() so Core 1 owns 100% of ESP sequence numbers.
++ */
++static unsigned int nss_ipsec_egress(void *priv, struct sk_buff *skb,
++				     const struct nf_hook_state *state)
++{
++	return nss_ipsec_xmit_steal(skb, state->out, skb->protocol);
++}
++#else
++static unsigned int nss_ipsec_postrouting(void *priv, struct sk_buff *skb,
++					  const struct nf_hook_state *state)
++{
++	__be16 proto = (state->pf == NFPROTO_IPV4) ? htons(ETH_P_IP) :
++		       (state->pf == NFPROTO_IPV6) ? htons(ETH_P_IPV6) : 0;
++
++	return nss_ipsec_xmit_steal(skb, state->out, proto);
 +}
 +
 +static const struct nf_hook_ops nss_ipsec_nf_ops[] = {
@@ -1600,6 +1680,7 @@ index 0000000000..ec1b986192
 +		.priority = NF_IP6_PRI_LAST,
 +	},
 +};
++#endif
 +
 +/* IPsec exception receive handler (Core 0 or Core 1 N2H rings). */
 +bool nss_ipsec_recv(struct nss_core *core, struct napi_struct *napi,
@@ -1950,13 +2031,18 @@ index 0000000000..ec1b986192
 +		fl.u.ip4.flowi4_proto = protocol;
 +		fl.u.ip4.flowi4_oif = READ_ONCE(nss_ipsec.xfrm_ifindex);
 +
-+		rt = ip_route_output(&init_net, t->src.u3.ip, t->dst.u3.ip,
++		rt = ip_route_output(&init_net, t->src.u3.ip, 0,
 +				     0, fl.u.ip4.flowi4_oif,
 +				     RT_SCOPE_UNIVERSE);
 +		if (IS_ERR(rt))
 +			return false;
 +		dst = &rt->dst;
 +	} else {
++		struct flowi6 fl6_rt = {
++			.daddr = t->src.u3.in6,
++			.flowi6_oif = READ_ONCE(nss_ipsec.xfrm_ifindex),
++		};
++
 +		ft->ip_ver = 6;
 +		for (i = 0; i < 4; i++) {
 +			ft->src_ip[i] = ntohl(t->dst.u3.ip6[i]);
@@ -1966,9 +2052,9 @@ index 0000000000..ec1b986192
 +		fl.u.ip6.saddr = t->dst.u3.in6;
 +		fl.u.ip6.daddr = t->src.u3.in6;
 +		fl.u.ip6.flowi6_proto = protocol;
-+		fl.u.ip6.flowi6_oif = READ_ONCE(nss_ipsec.xfrm_ifindex);
++		fl.u.ip6.flowi6_oif = fl6_rt.flowi6_oif;
 +
-+		dst = ip6_route_output(&init_net, NULL, &fl.u.ip6);
++		dst = ip6_route_output(&init_net, NULL, &fl6_rt);
 +		if (IS_ERR(dst))
 +			return false;
 +	}
@@ -2046,6 +2132,10 @@ index 0000000000..ec1b986192
 +				 NSS_IPSEC_CMN_MSG_FLOW_CREATE, m,
 +				 sizeof(m->msg.flow));
 +	if (ret) {
++		dev_warn_ratelimited(nss_ipsec.core->dev,
++				     "ipsec: inner FLOW_CREATE v%u proto %u failed: %d (err %u)\n",
++				     f->flow_tuple.ip_ver,
++				     f->flow_tuple.protocol, ret, m->cm.error);
 +		kfree(f);
 +		return ret;
 +	}
@@ -2079,11 +2169,32 @@ index 0000000000..ec1b986192
 +
 +	old = rcu_replace_pointer(nss_ipsec.xfrm_dev, dev, true);
 +	if (old != dev) {
++#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
++		if (nss_ipsec.egress_registered) {
++			nf_unregister_net_hook(&init_net,
++					       &nss_ipsec.egress_ops);
++			nss_ipsec.egress_registered = false;
++		}
++#endif
 +		dev_hold(dev);
 +		WRITE_ONCE(nss_ipsec.xfrm_ifindex, dev->ifindex);
 +		if (old)
 +			dev_put(old);
 +	}
++
++#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
++	if (!nss_ipsec.egress_registered) {
++		nss_ipsec.egress_ops = (struct nf_hook_ops){
++			.hook = nss_ipsec_egress,
++			.pf = NFPROTO_NETDEV,
++			.hooknum = NF_NETDEV_EGRESS,
++			.dev = dev,
++			.priority = NF_IP_PRI_FIRST,
++		};
++		if (!nf_register_net_hook(&init_net, &nss_ipsec.egress_ops))
++			nss_ipsec.egress_registered = true;
++	}
++#endif
 +}
 +
 +static void nss_ipsec_xfrm_dev_unbind(struct net_device *dev)
@@ -2094,6 +2205,12 @@ index 0000000000..ec1b986192
 +	if (cur != dev)
 +		return;
 +
++#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
++	if (nss_ipsec.egress_registered) {
++		nf_unregister_net_hook(&init_net, &nss_ipsec.egress_ops);
++		nss_ipsec.egress_registered = false;
++	}
++#endif
 +	WRITE_ONCE(nss_ipsec.xfrm_ifindex, 0);
 +	rcu_assign_pointer(nss_ipsec.xfrm_dev, NULL);
 +	synchronize_rcu();
@@ -2226,11 +2343,13 @@ index 0000000000..ec1b986192
 +	nss_ipsec.outer_if_c1 = NSS_INTERFACE_WITH_COREID(1, nss_ipsec.outer_if);
 +	nss_ipsec.core = core;
 +
++#if !IS_ENABLED(CONFIG_NETFILTER_EGRESS)
 +	ret = nf_register_net_hooks(&init_net, nss_ipsec_nf_ops,
 +				    ARRAY_SIZE(nss_ipsec_nf_ops));
 +	if (ret)
 +		goto err_mdata_outer;
 +	nss_ipsec.nf_registered = true;
++#endif
 +
 +	xfrm_register_km(&nss_ipsec_km);
 +	nss_ipsec.km_registered = true;
@@ -2285,11 +2404,13 @@ index 0000000000..ec1b986192
 +		xfrm_unregister_km(&nss_ipsec_km);
 +		nss_ipsec.km_registered = false;
 +	}
++#if !IS_ENABLED(CONFIG_NETFILTER_EGRESS)
 +	if (nss_ipsec.nf_registered) {
 +		nf_unregister_net_hooks(&init_net, nss_ipsec_nf_ops,
 +					ARRAY_SIZE(nss_ipsec_nf_ops));
 +		nss_ipsec.nf_registered = false;
 +	}
++#endif
 +
 +	list_for_each_entry_safe(f, ftmp, &nss_ipsec.flows, node) {
 +		list_del(&f->node);
@@ -2546,3 +2667,15 @@ index c77cc43908..43075e864c 100644
  				    nss_mesh_recv(core, napi, desc, skb) ||
  				    nss_data_recv(core, napi, desc, skb))
  					goto next;
+diff --git a/target/linux/qualcommax/ipq807x/config-default b/target/linux/qualcommax/ipq807x/config-default
+index 70cd220c7e..14d81576e5 100644
+--- a/target/linux/qualcommax/ipq807x/config-default
++++ b/target/linux/qualcommax/ipq807x/config-default
+@@ -13,6 +13,7 @@ CONFIG_MDIO_GPIO=y
+ # CONFIG_MFD_HI6421_SPMI is not set
+ CONFIG_MFD_SPMI_PMIC=y
+ CONFIG_MTD_UBI_NVMEM=y
++CONFIG_NETFILTER_EGRESS=y
+ CONFIG_NET_DSA_QCA8K=y
+ CONFIG_NET_DSA_TAG_QCA=y
+ CONFIG_NET_DSA_TAG_QCA_8021Q=y
