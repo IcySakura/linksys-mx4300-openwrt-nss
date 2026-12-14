@@ -11,12 +11,12 @@ Subject: [PATCH 7/7] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
  package/kernel/nss-wifi-drv/src/nss_flow.c    |   50 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |   19 +-
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2422 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2488 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   45 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
  .../linux/qualcommax/ipq807x/config-default   |    1 +
- 11 files changed, 2597 insertions(+), 23 deletions(-)
+ 11 files changed, 2663 insertions(+), 23 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -354,10 +354,10 @@ index e3ebaf0fb0..5f5bdbd223 100644
  #define NSS_IPV6_RULE_CREATE_TCP_VALID		0x002
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..bbe00be4e3
+index 0000000000..4f9de2b448
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,2422 @@
+@@ -0,0 +1,2488 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -668,6 +668,16 @@ index 0000000000..bbe00be4e3
 +	struct nss_ipsec_cmn_sa_tuple sa_tuple;
 +};
 +
++struct nss_ipsec_recent_sa {
++	u32 spi;
++	u32 if_id;
++	u32 next_seq;
++	bool rekey_requested;
++	unsigned long stamp;
++};
++
++#define NSS_IPSEC_RECENT_SA_MAX		16
++
 +struct nss_ipsec_state {
 +	struct nss_core *core;
 +	int inner_if;
@@ -691,6 +701,8 @@ index 0000000000..bbe00be4e3
 +	struct list_head sas;
 +	struct list_head outer_rules;
 +	struct list_head flows;
++	struct nss_ipsec_recent_sa recent[NSS_IPSEC_RECENT_SA_MAX];
++	u32 recent_idx;
 +	struct work_struct sync_work;
 +
 +	/* Firmware and host counters. */
@@ -1411,6 +1423,22 @@ index 0000000000..bbe00be4e3
 +
 +	if (!sa->decap) {
 +		struct nss_ipsec_inner_flow *f, *ftmp;
++		u64 sent = max_t(u64, sa->tx_pkts,
++				 (u64)atomic64_read(&sa->mdata_tx));
++
++		if (sent || sa->data.seq_start || sa->rekey_requested) {
++			u64 next_seq = (u64)sa->data.seq_start + sent + 65536;
++			struct nss_ipsec_recent_sa *rec =
++				&nss_ipsec.recent[nss_ipsec.recent_idx++ %
++						  NSS_IPSEC_RECENT_SA_MAX];
++
++			rec->spi = sa->tuple.spi_index;
++			rec->if_id = sa->if_id;
++			rec->next_seq = (next_seq < U32_MAX - 65536) ?
++					(u32)next_seq : 0;
++			rec->rekey_requested = sa->rekey_requested;
++			rec->stamp = jiffies;
++		}
 +
 +		list_for_each_entry_safe(f, ftmp, &nss_ipsec.flows, node) {
 +			if (nss_ipsec_sa_match(&f->sa_tuple, &sa->tuple))
@@ -1514,6 +1542,8 @@ index 0000000000..bbe00be4e3
 +			 * seq_start on encap SA creation.
 +			 */
 +			if (!w.specs[i].decap) {
++				bool matched_old = false;
++
 +				list_for_each_entry(sa, &nss_ipsec.sas, node) {
 +					u64 sent, next_seq;
 +
@@ -1541,7 +1571,43 @@ index 0000000000..bbe00be4e3
 +								w.specs[i].x;
 +						}
 +					}
++					matched_old = true;
 +					break;
++				}
++
++				/* Cross-family MOBIKE (IPv4 <-> IPv6) deletes
++				 * the old XFRM state before adding the new one;
++				 * match against recently removed encap SAs if a
++				 * reconcile ran in between.
++				 */
++				if (!matched_old) {
++					int j;
++
++					for (j = 0; j < NSS_IPSEC_RECENT_SA_MAX; j++) {
++						struct nss_ipsec_recent_sa *rec =
++							&nss_ipsec.recent[j];
++
++						if (!rec->spi ||
++						    rec->spi != w.specs[i].tuple.spi_index ||
++						    rec->if_id != w.specs[i].if_id ||
++						    time_after(jiffies,
++							       rec->stamp + 60 * HZ))
++							continue;
++
++						if (rec->next_seq)
++							w.specs[i].data.seq_start =
++								rec->next_seq;
++						w.specs[i].rekey_requested = true;
++						if (!rec->rekey_requested &&
++						    w.specs[i].x &&
++						    n_rekey < ARRAY_SIZE(rekey_xs)) {
++							xfrm_state_hold(w.specs[i].x);
++							rekey_xs[n_rekey++] =
++								w.specs[i].x;
++						}
++						rec->spi = 0;
++						break;
++					}
 +				}
 +			}
 +
