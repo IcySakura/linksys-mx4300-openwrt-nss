@@ -11,12 +11,12 @@ Subject: [PATCH 7/7] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
  package/kernel/nss-wifi-drv/src/nss_flow.c    |   50 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |   19 +-
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2309 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2422 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   45 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
  .../linux/qualcommax/ipq807x/config-default   |    1 +
- 11 files changed, 2484 insertions(+), 23 deletions(-)
+ 11 files changed, 2597 insertions(+), 23 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -354,10 +354,10 @@ index e3ebaf0fb0..5f5bdbd223 100644
  #define NSS_IPV6_RULE_CREATE_TCP_VALID		0x002
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..20f8779b39
+index 0000000000..bbe00be4e3
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,2309 @@
+@@ -0,0 +1,2422 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -629,6 +629,8 @@ index 0000000000..20f8779b39
 +	u16 crypto_idx;
 +	bool decap;
 +	bool seen;
++	bool rekey_requested;
++	atomic64_t mdata_tx;
 +
 +	/* Firmware SA_SYNC telemetry (updated from NAPI softirq). */
 +	u64 rx_pkts;
@@ -655,6 +657,8 @@ index 0000000000..20f8779b39
 +	u16 nonce_len;
 +	u32 if_id;
 +	bool decap;
++	bool rekey_requested;
++	struct xfrm_state *x;
 +};
 +
 +struct nss_ipsec_inner_flow {
@@ -732,7 +736,8 @@ index 0000000000..20f8779b39
 +			       const struct nss_ipsec_cmn_sa_tuple *b)
 +{
 +	if (a->ip_ver != b->ip_ver || a->protocol != b->protocol ||
-+	    a->spi_index != b->spi_index)
++	    a->spi_index != b->spi_index ||
++	    a->src_port != b->src_port || a->dest_port != b->dest_port)
 +		return false;
 +	if (a->ip_ver == IPVERSION)
 +		return a->src_ip[0] == b->src_ip[0] &&
@@ -751,6 +756,21 @@ index 0000000000..20f8779b39
 +	return nss_msg_send(core, m,
 +			    offsetof(struct nss_ipsec_cmn_msg, msg) + body_len);
 +}
++
++static int nss_ipsec_msg_send_quiet(struct nss_core *core, u32 if_num,
++				    enum nss_ipsec_cmn_msg_type type,
++				    struct nss_ipsec_cmn_msg *m,
++				    size_t body_len)
++{
++	m->cm.interface = if_num;
++	m->cm.type = type;
++
++	return nss_msg_send_quiet(core, m,
++				  offsetof(struct nss_ipsec_cmn_msg, msg) +
++				  body_len);
++}
++
++static void nss_ipsec_inner_flow_remove_locked(struct nss_ipsec_inner_flow *f);
 +
 +static int nss_ipsec_ctx_config(struct nss_core *core, int if_num,
 +				enum nss_ipsec_cmn_ctx_type type,
@@ -950,6 +970,8 @@ index 0000000000..20f8779b39
 +			spec->data.flags |= NSS_IPSEC_CMN_FLAG_COPY_DF;
 +	}
 +
++	xfrm_state_hold(x);
++	spec->x = x;
 +	w->count++;
 +	return 0;
 +}
@@ -1314,6 +1336,7 @@ index 0000000000..20f8779b39
 +	sa->crypto_idx = crypto_idx;
 +	sa->decap = spec->decap;
 +	sa->seen = true;
++	sa->rekey_requested = spec->rekey_requested;
 +
 +	if_num = sa->decap ? nss_ipsec.outer_if : nss_ipsec.inner_if;
 +	m->msg.sa.sa_tuple = sa->tuple;
@@ -1366,7 +1389,7 @@ index 0000000000..20f8779b39
 +	}
 +
 +	sa->outer = nss_ipsec_outer_hold(spec);
-+	list_add_tail_rcu(&sa->node, &nss_ipsec.sas);
++	list_add_rcu(&sa->node, &nss_ipsec.sas);
 +
 +	dev_info(core->dev,
 +		 "ipsec: offloaded %s SA spi %#x proto %u v%u crypto %u\n",
@@ -1385,6 +1408,15 @@ index 0000000000..20f8779b39
 +	synchronize_rcu();
 +
 +	nss_ipsec_outer_drop(sa->outer);
++
++	if (!sa->decap) {
++		struct nss_ipsec_inner_flow *f, *ftmp;
++
++		list_for_each_entry_safe(f, ftmp, &nss_ipsec.flows, node) {
++			if (nss_ipsec_sa_match(&f->sa_tuple, &sa->tuple))
++				nss_ipsec_inner_flow_remove_locked(f);
++		}
++	}
 +
 +	if (core && READ_ONCE(core->running) && nss_ipsec.ready) {
 +		m = kzalloc(sizeof(*m), GFP_KERNEL);
@@ -1429,52 +1461,129 @@ index 0000000000..20f8779b39
 +static void nss_ipsec_reconcile(struct work_struct *work)
 +{
 +	struct nss_ipsec_walk_ctx w = { .cap = NSS_IPSEC_MAX_SA };
++	struct xfrm_state *rekey_xs[NSS_IPSEC_MAX_SA];
 +	struct xfrm_state_walk walk;
 +	struct nss_ipsec_sa *sa, *tmp;
-+	u32 i;
++	struct nss_core *core = NULL;
++	bool encap_removed = false;
++	u32 i, n_rekey = 0;
 +
 +	if (READ_ONCE(nss_ipsec.ready) && !rcu_access_pointer(nss_ipsec.xfrm_dev))
 +		nss_ipsec_scan_xfrm_dev();
 +
-+	guard(mutex)(&nss_ipsec_lock);
++	scoped_guard(mutex, &nss_ipsec_lock) {
++		if (!nss_ipsec.ready || !nss_ipsec.core || !nss_ipsec.core->running)
++			return;
++		core = nss_ipsec.core;
 +
-+	if (!nss_ipsec.ready || !nss_ipsec.core || !nss_ipsec.core->running)
-+		return;
++		w.specs = kvcalloc(w.cap, sizeof(*w.specs), GFP_KERNEL);
++		if (!w.specs)
++			return;
 +
-+	w.specs = kvcalloc(w.cap, sizeof(*w.specs), GFP_KERNEL);
-+	if (!w.specs)
-+		return;
++		xfrm_state_walk_init(&walk, IPPROTO_ESP, NULL);
++		xfrm_state_walk(&init_net, &walk, nss_ipsec_walk_cb, &w);
++		xfrm_state_walk_done(&walk, &init_net);
 +
-+	xfrm_state_walk_init(&walk, IPPROTO_ESP, NULL);
-+	xfrm_state_walk(&init_net, &walk, nss_ipsec_walk_cb, &w);
-+	xfrm_state_walk_done(&walk, &init_net);
++		list_for_each_entry(sa, &nss_ipsec.sas, node)
++			sa->seen = false;
 +
-+	list_for_each_entry(sa, &nss_ipsec.sas, node)
-+		sa->seen = false;
++		for (i = 0; i < w.count; i++) {
++			bool found = false;
 +
-+	for (i = 0; i < w.count; i++) {
-+		bool found = false;
++			list_for_each_entry(sa, &nss_ipsec.sas, node) {
++				if (sa->decap == w.specs[i].decap &&
++				    nss_ipsec_sa_match(&sa->tuple,
++						       &w.specs[i].tuple)) {
++					sa->seen = true;
++					if (sa->outer &&
++					    !READ_ONCE(sa->outer->installed))
++						nss_ipsec_outer_push(sa->outer);
++					found = true;
++					break;
++				}
++			}
 +
-+		list_for_each_entry(sa, &nss_ipsec.sas, node) {
-+			if (sa->decap == w.specs[i].decap &&
-+			    nss_ipsec_sa_match(&sa->tuple, &w.specs[i].tuple)) {
-+				sa->seen = true;
-+				if (sa->outer && !READ_ONCE(sa->outer->installed))
-+					nss_ipsec_outer_push(sa->outer);
-+				found = true;
-+				break;
++			if (found)
++				continue;
++
++			/* MOBIKE or NAT-T port migration keeps the same SPI on
++			 * a new outer endpoint. Carry forward seq_start so the
++			 * peer's anti-replay window does not drop replies, and
++			 * request a one-shot CHILD_SA rekey via soft expire so
++			 * fresh SPIs are negotiated even if Core 1 ignores
++			 * seq_start on encap SA creation.
++			 */
++			if (!w.specs[i].decap) {
++				list_for_each_entry(sa, &nss_ipsec.sas, node) {
++					u64 sent, next_seq;
++
++					if (sa->seen || sa->decap ||
++					    sa->if_id != w.specs[i].if_id ||
++					    sa->tuple.spi_index !=
++					    w.specs[i].tuple.spi_index)
++						continue;
++
++					sent = max_t(u64, sa->tx_pkts,
++						     (u64)atomic64_read(&sa->mdata_tx));
++					if (sent || sa->data.seq_start ||
++					    sa->rekey_requested) {
++						next_seq = (u64)sa->data.seq_start +
++							   sent + 65536;
++						if (next_seq < U32_MAX - 65536)
++							w.specs[i].data.seq_start =
++								(u32)next_seq;
++						w.specs[i].rekey_requested = true;
++						if (!sa->rekey_requested &&
++						    w.specs[i].x &&
++						    n_rekey < ARRAY_SIZE(rekey_xs)) {
++							xfrm_state_hold(w.specs[i].x);
++							rekey_xs[n_rekey++] =
++								w.specs[i].x;
++						}
++					}
++					break;
++				}
++			}
++
++			nss_ipsec_sa_install(&w.specs[i]);
++		}
++
++		list_for_each_entry_safe(sa, tmp, &nss_ipsec.sas, node) {
++			if (!sa->seen) {
++				if (!sa->decap)
++					encap_removed = true;
++				nss_ipsec_sa_remove(sa);
 +			}
 +		}
 +
-+		if (!found)
-+			nss_ipsec_sa_install(&w.specs[i]);
++		for (i = 0; i < w.count; i++)
++			if (w.specs[i].x)
++				xfrm_state_put(w.specs[i].x);
++		kvfree(w.specs);
 +	}
 +
-+	list_for_each_entry_safe(sa, tmp, &nss_ipsec.sas, node)
-+		if (!sa->seen)
-+			nss_ipsec_sa_remove(sa);
++	if (encap_removed) {
++		struct net_device *xdev;
 +
-+	kvfree(w.specs);
++		rcu_read_lock();
++		xdev = rcu_dereference(nss_ipsec.xfrm_dev);
++		if (xdev)
++			dev_hold(xdev);
++		rcu_read_unlock();
++		if (xdev) {
++			nss_flow_withdraw_dev(xdev);
++			dev_put(xdev);
++		}
++	}
++
++	for (i = 0; i < n_rekey; i++) {
++		if (core)
++			dev_info(core->dev,
++				 "ipsec: migrated encap SA spi %#x, requesting CHILD_SA rekey\n",
++				 ntohl(rekey_xs[i]->id.spi));
++		km_state_expired(rekey_xs[i], 0, 0);
++		xfrm_state_put(rekey_xs[i]);
++	}
 +}
 +
 +static int nss_ipsec_km_notify(struct xfrm_state *x, const struct km_event *c)
@@ -1488,6 +1597,7 @@ index 0000000000..20f8779b39
 +	case XFRM_MSG_DELSA:
 +	case XFRM_MSG_EXPIRE:
 +	case XFRM_MSG_FLUSHSA:
++	case XFRM_MSG_MIGRATE:
 +		schedule_work(&nss_ipsec.sync_work);
 +		break;
 +	}
@@ -1512,7 +1622,8 @@ index 0000000000..20f8779b39
 +/* Resolve the offloaded encap SA for an inner flow via Linux XFRM policy. */
 +static bool nss_ipsec_lookup_encap_sa(const struct flowi *fl,
 +				      struct dst_entry *dst_orig,
-+				      struct nss_ipsec_cmn_sa_tuple *out)
++				      struct nss_ipsec_cmn_sa_tuple *out,
++				      bool count_tx)
 +{
 +	u32 tried[4] = {};
 +	int ntried = 0;
@@ -1553,6 +1664,8 @@ index 0000000000..20f8779b39
 +				if (!cand->decap &&
 +				    cand->tuple.spi_index == spi &&
 +				    cand->if_id == x->if_id) {
++					if (count_tx)
++						atomic64_inc(&cand->mdata_tx);
 +					*out = cand->tuple;
 +					dst_release(xdst);
 +					return true;
@@ -1718,7 +1831,7 @@ index 0000000000..20f8779b39
 +		return NF_ACCEPT;
 +	}
 +
-+	found = nss_ipsec_lookup_encap_sa(&fl, dst, &sa_tuple);
++	found = nss_ipsec_lookup_encap_sa(&fl, dst, &sa_tuple, true);
 +	if (dst_owned)
 +		dst_release(dst);
 +	if (!found)
@@ -2157,7 +2270,7 @@ index 0000000000..20f8779b39
 +			return false;
 +	}
 +
-+	if (!nss_ipsec_lookup_encap_sa(&fl, dst, st)) {
++	if (!nss_ipsec_lookup_encap_sa(&fl, dst, st, false)) {
 +		dst_release(dst);
 +		return false;
 +	}
@@ -2179,9 +2292,9 @@ index 0000000000..20f8779b39
 +		if (m) {
 +			m->msg.flow.flow_tuple = f->flow_tuple;
 +			m->msg.flow.sa_tuple = f->sa_tuple;
-+			if (!nss_ipsec_msg_send(core, nss_ipsec.inner_if,
-+						NSS_IPSEC_CMN_MSG_FLOW_DESTROY,
-+						m, sizeof(m->msg.flow)))
++			if (!nss_ipsec_msg_send_quiet(core, nss_ipsec.inner_if,
++						      NSS_IPSEC_CMN_MSG_FLOW_DESTROY,
++						      m, sizeof(m->msg.flow)))
 +				nss_ipsec.flow_destroys++;
 +		}
 +	}
@@ -2229,16 +2342,16 @@ index 0000000000..20f8779b39
 +	m->msg.flow.flow_tuple = f->flow_tuple;
 +	m->msg.flow.sa_tuple = f->sa_tuple;
 +
-+	ret = nss_ipsec_msg_send(nss_ipsec.core, nss_ipsec.inner_if,
-+				 NSS_IPSEC_CMN_MSG_FLOW_CREATE, m,
-+				 sizeof(m->msg.flow));
++	ret = nss_ipsec_msg_send_quiet(nss_ipsec.core, nss_ipsec.inner_if,
++				       NSS_IPSEC_CMN_MSG_FLOW_CREATE, m,
++				       sizeof(m->msg.flow));
 +	if (ret && m->cm.error == NSS_IPSEC_CMN_MSG_ERROR_FLOW_DUP) {
 +		memset(m, 0, sizeof(*m));
 +		m->msg.flow.flow_tuple = f->flow_tuple;
 +		m->msg.flow.sa_tuple = f->sa_tuple;
-+		nss_ipsec_msg_send(nss_ipsec.core, nss_ipsec.inner_if,
-+				   NSS_IPSEC_CMN_MSG_FLOW_DESTROY, m,
-+				   sizeof(m->msg.flow));
++		nss_ipsec_msg_send_quiet(nss_ipsec.core, nss_ipsec.inner_if,
++					 NSS_IPSEC_CMN_MSG_FLOW_DESTROY, m,
++					 sizeof(m->msg.flow));
 +		memset(m, 0, sizeof(*m));
 +		m->msg.flow.flow_tuple = f->flow_tuple;
 +		m->msg.flow.sa_tuple = f->sa_tuple;
