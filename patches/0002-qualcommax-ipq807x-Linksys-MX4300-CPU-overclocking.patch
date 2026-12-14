@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Sun, 15 Nov 2026 19:34:39 -0800
-Subject: [PATCH] qualcommax: ipq807x: Linksys MX4300 CPU overclocking (boost,
- off by default)
+Subject: [PATCH 2/7] qualcommax: ipq807x: Linksys MX4300 CPU overclocking
+ (boost, off by default)
 
 The IPQ8174's APSS PLL never runs faster than 1401.6 MHz (its multiplier
 is held at 73 inside the PLL), but the cores themselves run at 2208 MHz
@@ -17,17 +17,17 @@ when fed from GCC's GPLL2, which reaches the APSS mux as source 2.
   points until /sys/devices/system/cpu/cpufreq/boost is set, so the stock
   1382.4 MHz limit stays the default.
 ---
- .../linux/qualcommax/dts/ipq8174-mx4300.dts   |  94 +++++++++
- ...-from-GPLL2-above-the-APSS-PLL-limit.patch | 187 ++++++++++++++++++
- ...et-schedutil-reach-boost-frequencies.patch |  71 +++++++
- ...r3-runtime-voltage-offset-per-corner.patch | 138 +++++++++++++
- 4 files changed, 490 insertions(+)
- create mode 100644 target/linux/qualcommax/patches-6.18/9900-clk-qcom-ipq8074-run-the-CPU-from-GPLL2-above-the-APSS-PLL-limit.patch
- create mode 100644 target/linux/qualcommax/patches-6.18/9901-cpufreq-let-schedutil-reach-boost-frequencies.patch
- create mode 100644 target/linux/qualcommax/patches-6.18/9902-regulator-cpr3-runtime-voltage-offset-per-corner.patch
+ .../linux/qualcommax/dts/ipq8174-mx4300.dts   |  94 ++++++
+ ...-from-GPLL2-above-the-APSS-PLL-limit.patch | 187 ++++++++++++
+ ...et-schedutil-reach-boost-frequencies.patch |  56 ++++
+ ...r4-runtime-voltage-offset-per-corner.patch | 274 ++++++++++++++++++
+ 4 files changed, 611 insertions(+)
+ create mode 100644 target/linux/qualcommax/patches-7.3/9900-clk-qcom-ipq8074-run-the-CPU-from-GPLL2-above-the-APSS-PLL-limit.patch
+ create mode 100644 target/linux/qualcommax/patches-7.3/9901-cpufreq-let-schedutil-reach-boost-frequencies.patch
+ create mode 100644 target/linux/qualcommax/patches-7.3/9902-pmdomain-qcom-cpr4-runtime-voltage-offset-per-corner.patch
 
 diff --git a/target/linux/qualcommax/dts/ipq8174-mx4300.dts b/target/linux/qualcommax/dts/ipq8174-mx4300.dts
-index 3b84d48d6a..356c0f8773 100644
+index 3b84d48d6a..c5e111dd8b 100644
 --- a/target/linux/qualcommax/dts/ipq8174-mx4300.dts
 +++ b/target/linux/qualcommax/dts/ipq8174-mx4300.dts
 @@ -315,3 +315,97 @@
@@ -52,7 +52,7 @@ index 3b84d48d6a..356c0f8773 100644
 +&cpu_opp_table {
 +	opp-1497600000 {
 +		opp-hz = /bits/ 64 <1497600000>;
-+		opp-microvolt = <3>;
++		required-opps = <&cpr_opp3>;
 +		clock-latency-ns = <200000>;
 +		opp-supported-hw = <0xf>;
 +		turbo-mode;
@@ -75,7 +75,7 @@ index 3b84d48d6a..356c0f8773 100644
 +
 +	opp-2073600000 {
 +		opp-hz = /bits/ 64 <2073600000>;
-+		opp-microvolt = <6>;
++		required-opps = <&cpr_opp6>;
 +		clock-latency-ns = <200000>;
 +		opp-supported-hw = <0xf>;
 +		turbo-mode;
@@ -90,7 +90,7 @@ index 3b84d48d6a..356c0f8773 100644
 +	 * these only when asked to, with a raised voltage offset on corner 6. */
 +	opp-2304000000 {
 +		opp-hz = /bits/ 64 <2304000000>;
-+		opp-microvolt = <6>;
++		required-opps = <&cpr_opp6>;
 +		clock-latency-ns = <200000>;
 +		opp-supported-hw = <0xf>;
 +		turbo-mode;
@@ -98,7 +98,7 @@ index 3b84d48d6a..356c0f8773 100644
 +
 +	opp-2400000000 {
 +		opp-hz = /bits/ 64 <2400000000>;
-+		opp-microvolt = <6>;
++		required-opps = <&cpr_opp6>;
 +		clock-latency-ns = <200000>;
 +		opp-supported-hw = <0xf>;
 +		turbo-mode;
@@ -106,7 +106,7 @@ index 3b84d48d6a..356c0f8773 100644
 +
 +	opp-2496000000 {
 +		opp-hz = /bits/ 64 <2496000000>;
-+		opp-microvolt = <6>;
++		required-opps = <&cpr_opp6>;
 +		clock-latency-ns = <200000>;
 +		opp-supported-hw = <0xf>;
 +		turbo-mode;
@@ -114,7 +114,7 @@ index 3b84d48d6a..356c0f8773 100644
 +
 +	opp-2592000000 {
 +		opp-hz = /bits/ 64 <2592000000>;
-+		opp-microvolt = <6>;
++		required-opps = <&cpr_opp6>;
 +		clock-latency-ns = <200000>;
 +		opp-supported-hw = <0xf>;
 +		turbo-mode;
@@ -122,17 +122,17 @@ index 3b84d48d6a..356c0f8773 100644
 +
 +	opp-2688000000 {
 +		opp-hz = /bits/ 64 <2688000000>;
-+		opp-microvolt = <6>;
++		required-opps = <&cpr_opp6>;
 +		clock-latency-ns = <200000>;
 +		opp-supported-hw = <0xf>;
 +		turbo-mode;
 +	};
 +};
-diff --git a/target/linux/qualcommax/patches-6.18/9900-clk-qcom-ipq8074-run-the-CPU-from-GPLL2-above-the-APSS-PLL-limit.patch b/target/linux/qualcommax/patches-6.18/9900-clk-qcom-ipq8074-run-the-CPU-from-GPLL2-above-the-APSS-PLL-limit.patch
+diff --git a/target/linux/qualcommax/patches-7.3/9900-clk-qcom-ipq8074-run-the-CPU-from-GPLL2-above-the-APSS-PLL-limit.patch b/target/linux/qualcommax/patches-7.3/9900-clk-qcom-ipq8074-run-the-CPU-from-GPLL2-above-the-APSS-PLL-limit.patch
 new file mode 100644
 index 0000000000..a9f9c8a35d
 --- /dev/null
-+++ b/target/linux/qualcommax/patches-6.18/9900-clk-qcom-ipq8074-run-the-CPU-from-GPLL2-above-the-APSS-PLL-limit.patch
++++ b/target/linux/qualcommax/patches-7.3/9900-clk-qcom-ipq8074-run-the-CPU-from-GPLL2-above-the-APSS-PLL-limit.patch
 @@ -0,0 +1,187 @@
 +From: Myles Liu <lyx981mike@gmail.com>
 +Subject: clk: qcom: ipq8074: run the CPU from GPLL2 above the APSS PLL's limit
@@ -321,15 +321,14 @@ index 0000000000..a9f9c8a35d
 + 	.clkr = {
 + 		.enable_reg = 0x0b000,
 + 		.enable_mask = BIT(2),
-diff --git a/target/linux/qualcommax/patches-6.18/9901-cpufreq-let-schedutil-reach-boost-frequencies.patch b/target/linux/qualcommax/patches-6.18/9901-cpufreq-let-schedutil-reach-boost-frequencies.patch
+diff --git a/target/linux/qualcommax/patches-7.3/9901-cpufreq-let-schedutil-reach-boost-frequencies.patch b/target/linux/qualcommax/patches-7.3/9901-cpufreq-let-schedutil-reach-boost-frequencies.patch
 new file mode 100644
-index 0000000000..f99064e238
+index 0000000000..c34e2c7abe
 --- /dev/null
-+++ b/target/linux/qualcommax/patches-6.18/9901-cpufreq-let-schedutil-reach-boost-frequencies.patch
-@@ -0,0 +1,71 @@
++++ b/target/linux/qualcommax/patches-7.3/9901-cpufreq-let-schedutil-reach-boost-frequencies.patch
+@@ -0,0 +1,56 @@
 +From: Myles Liu <lyx981mike@gmail.com>
-+Subject: cpufreq: boost: let schedutil reach boost frequencies, leave the
-+ limit to userspace
++Subject: cpufreq: boost: let schedutil reach boost frequencies
 +
 +schedutil maps full utilization to the CPUs' reference frequency, which
 +arch_topology (init_cpu_capacity_callback) takes from cpuinfo.max_freq
@@ -340,15 +339,10 @@ index 0000000000..f99064e238
 +boost changes cpuinfo.max_freq, move the reference along, for the CPUs
 +whose reference was taken from it.
 +
-+Enabling boost also no longer raises the policy limit to the top boost
-+frequency: on the MX4300 the top boost frequencies need a raised voltage,
-+so userspace raises scaling_max_freq itself, after setting the voltage.
-+Disabling boost still lowers the limit.
-+
 +Signed-off-by: Myles Liu <lyx981mike@gmail.com>
 +
-+--- a/drivers/cpufreq/cpufreq.c	2026-11-15 19:56:46.466996596 -0800
-++++ b/drivers/cpufreq/cpufreq.c	2026-11-15 21:13:06.380283371 -0800
++--- a/drivers/cpufreq/cpufreq.c
+++++ b/drivers/cpufreq/cpufreq.c
 +@@ -14,6 +14,7 @@
 + 
 + #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -357,27 +351,27 @@ index 0000000000..f99064e238
 + #include <linux/cpu.h>
 + #include <linux/cpufreq.h>
 + #include <linux/cpu_cooling.h>
-+@@ -2782,6 +2783,8 @@
++@@ -2867,6 +2868,7 @@ EXPORT_SYMBOL_GPL(cpufreq_update_limits);
 +  *********************************************************************/
 + int cpufreq_boost_set_sw(struct cpufreq_policy *policy, int state)
 + {
 ++	unsigned int old_max = policy->cpuinfo.max_freq;
-++	unsigned int old_limit = policy->max;
 + 	int ret;
 + 
 + 	if (!policy->freq_table)
-+@@ -2793,6 +2796,31 @@
-+ 		return ret;
-+ 	}
-+ 
++@@ -2875,6 +2877,23 @@ int cpufreq_boost_set_sw(struct cpufreq_policy *policy, int state)
++ 	ret = cpufreq_frequency_table_cpuinfo(policy);
++ 	if (ret)
++ 		pr_err("%s: Policy frequency update failed\n", __func__);
 ++#ifdef CONFIG_GENERIC_ARCH_TOPOLOGY
-++	/*
-++	 * schedutil maps full utilization to the CPUs' reference frequency,
-++	 * which arch_topology takes from cpuinfo.max_freq once, when the policy
-++	 * is created. Where it did, follow the boost state; otherwise the
-++	 * boost frequencies stay out of schedutil's reach.
-++	 */
-++	{
+++	else {
+++		/*
+++		 * schedutil maps full utilization to the CPUs' reference
+++		 * frequency, which arch_topology takes from cpuinfo.max_freq
+++		 * once, when the policy is created. Where it did, follow the
+++		 * boost state; otherwise the boost frequencies stay out of
+++		 * schedutil's reach.
+++		 */
 ++		int cpu;
 ++
 ++		for_each_cpu(cpu, policy->related_cpus)
@@ -386,159 +380,286 @@ index 0000000000..f99064e238
 ++					policy->cpuinfo.max_freq;
 ++	}
 ++#endif
-++
-++	/*
-++	 * Enabling boost makes the boost frequencies available without raising
-++	 * the limit: userspace raises scaling_max_freq when it is ready for
-++	 * them (e.g. after adjusting the voltage). Disabling boost still lowers
-++	 * the limit to the highest non-boost frequency.
-++	 */
-++	if (state)
-++		policy->max = min(old_limit, policy->max);
-+ 	ret = freq_qos_update_request(policy->max_freq_req, policy->max);
-+ 	if (ret < 0)
-+ 		return ret;
-diff --git a/target/linux/qualcommax/patches-6.18/9902-regulator-cpr3-runtime-voltage-offset-per-corner.patch b/target/linux/qualcommax/patches-6.18/9902-regulator-cpr3-runtime-voltage-offset-per-corner.patch
++ 
++ 	return ret;
++ }
+diff --git a/target/linux/qualcommax/patches-7.3/9902-pmdomain-qcom-cpr4-runtime-voltage-offset-per-corner.patch b/target/linux/qualcommax/patches-7.3/9902-pmdomain-qcom-cpr4-runtime-voltage-offset-per-corner.patch
 new file mode 100644
-index 0000000000..86fe958be4
+index 0000000000..8a5e9c89fa
 --- /dev/null
-+++ b/target/linux/qualcommax/patches-6.18/9902-regulator-cpr3-runtime-voltage-offset-per-corner.patch
-@@ -0,0 +1,138 @@
++++ b/target/linux/qualcommax/patches-7.3/9902-pmdomain-qcom-cpr4-runtime-voltage-offset-per-corner.patch
+@@ -0,0 +1,274 @@
 +From: Myles Liu <lyx981mike@gmail.com>
-+Subject: regulator: cpr3: runtime voltage offset per corner
++Subject: pmdomain: qcom: cpr4: runtime voltage offset per corner
 +
-+Add a debugfs file, offset_volt, next to each corner's floor_volt,
-+ceiling_volt and open_loop_volt (writable for the corner selected through
-+corner/index). Writing an offset in microvolts shifts that corner's floor,
-+ceiling, open-loop and last voltages by the change, and its target
-+quotients by the matching amount (cpr3_quot_adjustment with the corner's
-+RO scaling factors), then re-aggregates the controller state. Closed-loop
-+CPR keeps adapting around the new point.
++Add per-corner debugfs controls under qcom_cpr4/thread0_ctrl/ (mirroring
++the cpr3 corner/index, floor_volt, ceiling_volt, last_volt, offset_volt,
++and current_corner/last_volt layout) for closed-loop CPRv4 controllers.
++Writing offset_volt in microvolts shifts the selected corner's floor,
++ceiling, open-loop, and last voltages by the delta and shifts its target
++quotient by the matching amount (using the corner's RO scaling factor),
++then commits the updated corner when active.
 +
-+The result must keep the corner between 592 and 1064 mV; offsets are
-+limited to +-200 mV.
++Also set ipq8074_cpr_desc.corner_freq to the stock six IPQ8074 corner
++frequencies so board-level boost OPPs above 2208 MHz sharing cpr_opp6 do
++not distort corner interpolation.
 +
-+Used by mx4300-cpu-oc for voltage tuning and for speeds above 2208 MHz.
++Used by mx4300-cpu-oc for voltage tuning and speeds above 2208 MHz.
 +
 +Signed-off-by: Myles Liu <lyx981mike@gmail.com>
 +
-+--- a/drivers/regulator/cpr3-regulator.h	2026-11-15 20:40:04.246348753 -0800
-++++ b/drivers/regulator/cpr3-regulator.h	2026-11-15 20:40:33.796561695 -0800
-+@@ -143,6 +143,10 @@
-+  *			corner on CPRh controllers.
-+  * @sdelta:		The CPR4 controller specific data for this corner. This
-+  *			field is applicable for CPR4 controllers.
-++ * @user_offset_volt:	Voltage offset in microvolts requested at runtime
-++ *			through debugfs (offset_volt), already applied to the
-++ *			floor, ceiling, open-loop and last voltages and to the
-++ *			target quotients of this corner.
-+  *
-+  * The value of last_volt is initialized inside of the cpr3_regulator_register()
-+  * call with the open_loop_volt value.  It can later be updated to the settled
-+@@ -177,6 +181,7 @@
-+ 	int			aging_derate;
-+ 	bool			use_open_loop;
-+ 	struct cpr4_sdelta	*sdelta;
-++	int			user_offset_volt;
++--- a/drivers/pmdomain/qcom/cpr4.c
+++++ b/drivers/pmdomain/qcom/cpr4.c
++@@ -101,6 +101,7 @@ struct corner {
++ 	int warm_uV;
++ 	int cold_uV;
++ 	int quot_adjust;
+++	int user_offset_uV;
++ 	u64 freq;
++ 	struct fuse_corner *fuse_corner;
 + };
++@@ -313,6 +314,7 @@ struct cpr_thread {
++ 	struct device		*attached_cpu_dev;
++ 	struct work_struct	restart_work;
++ 	bool			restarting;
+++	int			debug_corner;
 + 
-+ /**
-+--- a/drivers/regulator/cpr3-regulator.c	2026-11-15 20:40:04.246348753 -0800
-++++ b/drivers/regulator/cpr3-regulator.c	2026-11-15 22:08:41.102864510 -0800
-+@@ -3744,6 +3744,78 @@
-+ DEFINE_SIMPLE_ATTRIBUTE(cpr3_debug_corner_int_fops, cpr3_debug_corner_int_get,
-+ 			NULL, "%lld\n");
++ 	const struct cpr_fuse	*cpr_fuses;
++ 	const struct cpr_thread_desc *desc;
++@@ -2447,6 +2449,183 @@ unlock:
++ }
++ DEFINE_SHOW_ATTRIBUTE(cpr4_debug_info);
 + 
-++/*
-++ * Runtime voltage offset for one corner (debugfs "offset_volt" next to the
-++ * corner's index file). Shifts the corner's floor, ceiling, open-loop and
-++ * last voltages by the change in offset and moves its target quotients by
-++ * the matching amount, so closed-loop CPR keeps working around the new
-++ * point. The result must stay inside the absolute limits below.
-++ */
-++#define CPR3_USER_OFFSET_LIMIT		200000
-++#define CPR3_USER_VOLT_MIN		592000
-++#define CPR3_USER_VOLT_MAX		1064000
+++#define CPR4_USER_OFFSET_LIMIT		200000
 ++
-++static int cpr3_debug_corner_offset_get(void *data, u64 *val)
+++static int cpr4_debug_corner_index_get(void *data, u64 *val)
 ++{
-++	struct cpr3_debug_corner_info *info = data;
-++	struct cpr3_controller *ctrl = info->vreg->thread->ctrl;
-++	int i;
+++	struct cpr_thread *thread = data;
+++	struct cpr_drv *drv = thread->drv;
 ++
-++	mutex_lock(&ctrl->lock);
-++	i = max(*info->index, 0);
-++	*val = (s64)info->vreg->corner[i].user_offset_volt;
-++	mutex_unlock(&ctrl->lock);
+++	mutex_lock(&drv->lock);
+++	*val = thread->debug_corner + 1;
+++	mutex_unlock(&drv->lock);
 ++
 ++	return 0;
 ++}
 ++
-++static int cpr3_debug_corner_offset_set(void *data, u64 val)
+++static int cpr4_debug_corner_index_set(void *data, u64 val)
 ++{
-++	struct cpr3_debug_corner_info *info = data;
-++	struct cpr3_regulator *vreg = info->vreg;
-++	struct cpr3_controller *ctrl = vreg->thread->ctrl;
-++	struct cpr3_corner *corner;
-++	int offset = (int)(s64)val;
-++	int delta, i, rc;
+++	struct cpr_thread *thread = data;
+++	struct cpr_drv *drv = thread->drv;
 ++
-++	if (offset < -CPR3_USER_OFFSET_LIMIT || offset > CPR3_USER_OFFSET_LIMIT)
+++	mutex_lock(&drv->lock);
+++	if (!thread->corners || !val || val > thread->num_corners) {
+++		mutex_unlock(&drv->lock);
+++		return -EINVAL;
+++	}
+++	thread->debug_corner = val - 1;
+++	mutex_unlock(&drv->lock);
+++
+++	return 0;
+++}
+++DEFINE_DEBUGFS_ATTRIBUTE(cpr4_debug_corner_index_fops,
+++			 cpr4_debug_corner_index_get,
+++			 cpr4_debug_corner_index_set, "%llu\n");
+++
+++static struct corner *cpr4_debug_corner_get(struct cpr_thread *thread)
+++{
+++	if (!thread->corners || thread->debug_corner < 0 ||
+++	    thread->debug_corner >= thread->num_corners)
+++		return NULL;
+++	return &thread->corners[thread->debug_corner];
+++}
+++
+++static int cpr4_debug_floor_get(void *data, u64 *val)
+++{
+++	struct cpr_thread *thread = data;
+++	struct corner *c;
+++
+++	mutex_lock(&thread->drv->lock);
+++	c = cpr4_debug_corner_get(thread);
+++	*val = c ? c->min_uV : 0;
+++	mutex_unlock(&thread->drv->lock);
+++	return 0;
+++}
+++DEFINE_DEBUGFS_ATTRIBUTE(cpr4_debug_floor_fops, cpr4_debug_floor_get, NULL, "%lld\n");
+++
+++static int cpr4_debug_ceiling_get(void *data, u64 *val)
+++{
+++	struct cpr_thread *thread = data;
+++	struct corner *c;
+++
+++	mutex_lock(&thread->drv->lock);
+++	c = cpr4_debug_corner_get(thread);
+++	*val = c ? c->max_uV : 0;
+++	mutex_unlock(&thread->drv->lock);
+++	return 0;
+++}
+++DEFINE_DEBUGFS_ATTRIBUTE(cpr4_debug_ceiling_fops, cpr4_debug_ceiling_get, NULL, "%lld\n");
+++
+++static int cpr4_debug_last_get(void *data, u64 *val)
+++{
+++	struct cpr_thread *thread = data;
+++	struct corner *c;
+++
+++	mutex_lock(&thread->drv->lock);
+++	c = cpr4_debug_corner_get(thread);
+++	*val = c ? c->last_uV : 0;
+++	mutex_unlock(&thread->drv->lock);
+++	return 0;
+++}
+++DEFINE_DEBUGFS_ATTRIBUTE(cpr4_debug_last_fops, cpr4_debug_last_get, NULL, "%lld\n");
+++
+++static int cpr4_debug_cur_last_get(void *data, u64 *val)
+++{
+++	struct cpr_thread *thread = data;
+++
+++	mutex_lock(&thread->drv->lock);
+++	*val = thread->corner ? thread->corner->last_uV : thread->drv->last_uV;
+++	mutex_unlock(&thread->drv->lock);
+++	return 0;
+++}
+++DEFINE_DEBUGFS_ATTRIBUTE(cpr4_debug_cur_last_fops, cpr4_debug_cur_last_get, NULL, "%lld\n");
+++
+++static int cpr4_debug_offset_get(void *data, u64 *val)
+++{
+++	struct cpr_thread *thread = data;
+++	struct corner *c;
+++
+++	mutex_lock(&thread->drv->lock);
+++	c = cpr4_debug_corner_get(thread);
+++	*val = c ? (s64)c->user_offset_uV : 0;
+++	mutex_unlock(&thread->drv->lock);
+++	return 0;
+++}
+++
+++static int cpr4_debug_offset_set(void *data, u64 val)
+++{
+++	struct cpr_thread *thread = data;
+++	struct cpr_drv *drv = thread->drv;
+++	const struct cpr_thread_desc *tdesc = thread->desc;
+++	struct corner *corner;
+++	int offset = (int)(s64)val;
+++	int delta, fnum, ro_sel, factor, dq, new_last, ret = 0;
+++
+++	if (offset < -CPR4_USER_OFFSET_LIMIT ||
+++	    offset > CPR4_USER_OFFSET_LIMIT)
 ++		return -EINVAL;
 ++
-++	mutex_lock(&ctrl->lock);
+++	mutex_lock(&drv->lock);
 ++
-++	corner = &vreg->corner[max(*info->index, 0)];
-++	delta = offset - corner->user_offset_volt;
-++	if (corner->floor_volt + delta < CPR3_USER_VOLT_MIN ||
-++	    corner->ceiling_volt + delta > CPR3_USER_VOLT_MAX) {
-++		mutex_unlock(&ctrl->lock);
+++	corner = cpr4_debug_corner_get(thread);
+++	if (!corner || !corner->fuse_corner) {
+++		mutex_unlock(&drv->lock);
+++		return -ENODEV;
+++	}
+++
+++	delta = offset - corner->user_offset_uV;
+++	if (!delta) {
+++		mutex_unlock(&drv->lock);
+++		return 0;
+++	}
+++
+++	if (corner->min_uV + delta < (int)drv->desc->cpr_base_voltage ||
+++	    corner->max_uV + delta > (int)drv->desc->cpr_max_voltage) {
+++		mutex_unlock(&drv->lock);
 ++		return -ERANGE;
 ++	}
 ++
-++	corner->floor_volt += delta;
-++	corner->ceiling_volt += delta;
-++	corner->open_loop_volt += delta;
-++	corner->last_volt = clamp(corner->last_volt + delta,
-++				  corner->floor_volt, corner->ceiling_volt);
-++	for (i = 0; i < CPR3_RO_COUNT; i++)
-++		if (corner->target_quot[i])
-++			corner->target_quot[i] += cpr3_quot_adjustment(
-++						corner->ro_scale[i], delta);
-++	corner->user_offset_volt = offset;
-++
-++	rc = cpr3_regulator_update_ctrl_state(ctrl);
-++
-++	mutex_unlock(&ctrl->lock);
-++
-++	cpr3_info(vreg, "corner %d offset %d uV: floor %d, ceiling %d, rc=%d\n",
-++		  max(*info->index, 0) + 1, offset, corner->floor_volt,
-++		  corner->ceiling_volt, rc);
-++
-++	return rc;
-++}
-++DEFINE_SIMPLE_ATTRIBUTE_SIGNED(cpr3_debug_corner_offset_fops,
-++			cpr3_debug_corner_offset_get,
-++			cpr3_debug_corner_offset_set, "%lld\n");
-++
-+ /**
-+  * cpr3_debugfs_create_corner_int - create a debugfs file that is used to read
-+  *		a signed int value out of a CPR3 regulator's corner array
-+@@ -3880,6 +3952,17 @@
-+ 	}
-+ 
-+ 	info = devm_kzalloc(vreg->thread->ctrl->dev, sizeof(*info), GFP_KERNEL);
-++	if (info) {
-++		info->vreg = vreg;
-++		info->index = index;
-++		debugfs_create_file("offset_volt",
-++				    index == &vreg->debug_corner ?
-++					S_IRUGO | S_IWUSR : S_IRUGO,
-++				    corner_dir, info,
-++				    &cpr3_debug_corner_offset_fops);
+++	fnum = corner->fuse_corner - thread->fuse_corners;
+++	ro_sel = corner->fuse_corner->ring_osc_idx;
+++	factor = tdesc->ro_scaling_factor[tdesc->ro_scaling_factor_common ? 0 : fnum][ro_sel];
+++	dq = (int)div_s64((s64)factor * delta, 1000000);
+++	if (corner->fuse_corner->quot - (corner->quot_adjust - dq) <= 0) {
+++		mutex_unlock(&drv->lock);
+++		return -ERANGE;
 ++	}
 ++
-++	info = devm_kzalloc(vreg->thread->ctrl->dev, sizeof(*info), GFP_KERNEL);
-+ 	if (!info)
-+ 		return;
+++	corner->min_uV += delta;
+++	corner->max_uV += delta;
+++	corner->uV += delta;
+++	new_last = clamp(corner->last_uV + delta, corner->min_uV, corner->max_uV);
+++	if (drv->vreg_step)
+++		new_last = clamp_t(int,
+++				   DIV_ROUND_CLOSEST(new_last, drv->vreg_step) * drv->vreg_step,
+++				   corner->min_uV, corner->max_uV);
+++	corner->last_uV = new_last;
+++	corner->quot_adjust -= dq;
+++	corner->user_offset_uV = offset;
+++
+++	if (thread->corner == corner) {
+++		cpr_ctl_disable(thread);
+++		cpr_irq_clr(thread);
+++		cpr_corner_restore(thread, corner);
+++		ret = cpr_commit_state(thread);
+++		cpr_ctl_enable(thread);
+++	}
+++
+++	mutex_unlock(&drv->lock);
+++
+++	dev_info(drv->dev, "corner %d offset %d uV: floor %d, ceiling %d, rc=%d\n",
+++		 thread->debug_corner + 1, offset, corner->min_uV,
+++		 corner->max_uV, ret);
+++
+++	return ret;
+++}
+++DEFINE_DEBUGFS_ATTRIBUTE_SIGNED(cpr4_debug_offset_fops,
+++				cpr4_debug_offset_get,
+++				cpr4_debug_offset_set, "%lld\n");
+++
++ static void cpr4_debugfs_init(struct cpr_drv *drv)
++ {
++ 	int i;
++@@ -2463,6 +2643,33 @@ static void cpr4_debugfs_init(struct cpr_drv *drv)
 + 
++ 		debugfs_create_file(buf, 0444, drv->debugfs, &drv->threads[i],
++ 				    &cpr4_debug_info_fops);
+++
+++		if (!drv->desc->open_loop) {
+++			struct dentry *ctrl, *cdir, *cur;
+++
+++			snprintf(buf, sizeof(buf), "thread%d_ctrl", i);
+++			ctrl = debugfs_create_dir(buf, drv->debugfs);
+++			cdir = debugfs_create_dir("corner", ctrl);
+++			debugfs_create_file("index", 0644, cdir,
+++					    &drv->threads[i],
+++					    &cpr4_debug_corner_index_fops);
+++			debugfs_create_file("floor_volt", 0444, cdir,
+++					    &drv->threads[i],
+++					    &cpr4_debug_floor_fops);
+++			debugfs_create_file("ceiling_volt", 0444, cdir,
+++					    &drv->threads[i],
+++					    &cpr4_debug_ceiling_fops);
+++			debugfs_create_file("last_volt", 0444, cdir,
+++					    &drv->threads[i],
+++					    &cpr4_debug_last_fops);
+++			debugfs_create_file("offset_volt", 0644, cdir,
+++					    &drv->threads[i],
+++					    &cpr4_debug_offset_fops);
+++			cur = debugfs_create_dir("current_corner", ctrl);
+++			debugfs_create_file("last_volt", 0444, cur,
+++					    &drv->threads[i],
+++					    &cpr4_debug_cur_last_fops);
+++		}
++ 	}
++ }
++ 
++@@ -2911,6 +3117,10 @@ static const u32 ipq8074_corner_min_uV[] = {
++ 	592000, 648000, 712000, 744000, 784000, 848000,
++ };
++ 
+++static const u64 ipq8074_corner_freq[] = {
+++	1017600000, 1382400000, 1651200000, 1843200000, 1920000000, 2208000000,
+++};
+++
++ static const struct cpr_thread_desc ipq8074_thread = {
++ 	.controller_id = 0,
++ 	.hw_tid = 0,
++@@ -2985,6 +3195,7 @@ static const struct cpr_desc ipq8074_cpr_desc = {
++ 	.cpr_max_voltage = 1064000,
++ 	.corner_max_uV = ipq8074_corner_max_uV,
++ 	.corner_min_uV = ipq8074_corner_min_uV,
+++	.corner_freq = ipq8074_corner_freq,
++ 	.reduce_to_corner_uV = true,
++ 	.get_supported_hw = ipq8074_cpr_get_supported_hw,
++ 	.init_fuse_data = ipq8074_cpr_init_fuse_data,

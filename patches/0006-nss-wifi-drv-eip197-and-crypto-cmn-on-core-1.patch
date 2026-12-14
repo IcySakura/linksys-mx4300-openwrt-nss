@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 13:24:03 -0800
-Subject: [PATCH] nss-wifi-drv: initialize EIP-197 and nss_crypto_cmn on Core 1
+Subject: [PATCH 6/7] nss-wifi-drv: initialize EIP-197 and nss_crypto_cmn on
+ Core 1
 
 Add the MX4300 EIP-197 DT node (0x39880000, crypto clocks) and implement EIP-197 hardware initialization (reset, HIA/PE/FRC/TRC/FLUE setup, kernel CSPRNG seeding, ifpp/ipue/ofpp/opue firmware loading) and Core 1 nss_crypto_cmn context management with /sys/kernel/debug/39400000.nss/crypto diagnostics.
 ---
@@ -32,7 +33,7 @@ index 75968008a3..13f156d63d 100644
  ccflags-y += -I$(src)/include
  ccflags-y += -DCONFIG_NSS_WIFI_DRV=1
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index aa95a7a5ab..3ff8978e3d 100644
+index 769cca0cf4..588b0a0c00 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
 @@ -36,6 +36,7 @@
@@ -43,7 +44,7 @@ index aa95a7a5ab..3ff8978e3d 100644
  
  /* Core control registers, in the "nphys" range. */
  #define NSS_CORE_RESET_CTRL		0x0004
-@@ -482,6 +483,9 @@ static void nss_core_halt(struct nss_core *core)
+@@ -557,6 +558,9 @@ static void nss_core_halt(struct nss_core *core)
  	if (peer)
  		WRITE_ONCE(peer->c2c_ready, false);
  
@@ -53,7 +54,7 @@ index aa95a7a5ab..3ff8978e3d 100644
  	if (core->id == 0)
  		qca_ppe_fw_carrier_set(core->conduit, NULL);
  	writel(1, core->nphys + NSS_CORE_RESET_CTRL);
-@@ -1215,8 +1219,11 @@ static void nss_core_restart(struct work_struct *work)
+@@ -1290,8 +1294,11 @@ static void nss_core_restart(struct work_struct *work)
  	scoped_guard(mutex, &core->lock)
  		if (READ_ONCE(core->up) && !core->loaded)
  			ret = nss_core_boot(core);
@@ -66,7 +67,7 @@ index aa95a7a5ab..3ff8978e3d 100644
  	/* After a fault the radios' interfaces are registered with the dead
  	 * instance; after a WLAN reset they are about to register again.
  	 */
-@@ -1275,6 +1282,9 @@ static int nss_boot_set(void *data, u64 val)
+@@ -1345,6 +1352,9 @@ static int nss_boot_set(void *data, u64 val)
  
  	nss_c2c_try_setup();
  
@@ -76,7 +77,7 @@ index aa95a7a5ab..3ff8978e3d 100644
  	if (core->id == 0) {
  		nss_phys_arm_ports(core);
  		/* The radios' interfaces registered with the last instance. */
-@@ -1729,6 +1739,13 @@ static const struct file_operations nss_c2c_fops = {
+@@ -1799,6 +1809,13 @@ static const struct file_operations nss_c2c_fops = {
  	.release = single_release,
  };
  
@@ -90,7 +91,7 @@ index aa95a7a5ab..3ff8978e3d 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -1953,6 +1970,10 @@ static int nss_probe(struct platform_device *pdev)
+@@ -2022,6 +2039,10 @@ static int nss_probe(struct platform_device *pdev)
  	debugfs_create_file("load", 0400, core->debugfs, core, &nss_load_fops);
  	debugfs_create_file("c2c", 0600, core->debugfs, core, &nss_c2c_fops);
  
@@ -1218,10 +1219,10 @@ index b81c6abffa..c77cc43908 100644
  	if (core->id != 0)
  		return;
 diff --git a/target/linux/qualcommax/dts/ipq8174-mx4300.dts b/target/linux/qualcommax/dts/ipq8174-mx4300.dts
-index 23db9e25ef..6022a4cc1f 100644
+index eeddb89789..dd725441cd 100644
 --- a/target/linux/qualcommax/dts/ipq8174-mx4300.dts
 +++ b/target/linux/qualcommax/dts/ipq8174-mx4300.dts
-@@ -325,6 +325,19 @@
+@@ -323,6 +323,19 @@
  	status = "okay";
  };
  

@@ -23,7 +23,11 @@
 CONFIG=mx4300-cpu-oc
 POLICY=/sys/devices/system/cpu/cpufreq/policy0
 BOOST=/sys/devices/system/cpu/cpufreq/boost
-CPR=/sys/kernel/debug/cpr3-regulator/apc/thread0/apc_corner
+if [ -d /sys/kernel/debug/qcom_cpr4/thread0_ctrl ]; then
+	CPR=/sys/kernel/debug/qcom_cpr4/thread0_ctrl
+else
+	CPR=/sys/kernel/debug/cpr3-regulator/apc/thread0/apc_corner
+fi
 STOCK_MAX=1382400
 FAMILY_MAX=2208000	# above this: "extreme"
 STRESS=/usr/libexec/mx4300-cpu-oc-stress

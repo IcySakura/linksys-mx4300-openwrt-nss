@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Mon, 16 Nov 2026 22:43:39 -0800
-Subject: [PATCH] qualcommax: ipq807x: use the CPU's AES instructions in the
- kernel
+Subject: [PATCH 3/7] qualcommax: ipq807x: use the CPU's AES instructions in
+ the kernel
 
 The Cortex-A53 cores have the ARMv8 Crypto Extensions, but the kernel was
 built without the drivers that use them, so kernel AES ran as generic C.
@@ -15,7 +15,7 @@ AES-CBC + HMAC-SHA256 3.3 Gbit/s. Used by the kernel's own crypto users
  1 file changed, 4 insertions(+)
 
 diff --git a/target/linux/qualcommax/ipq807x/config-default b/target/linux/qualcommax/ipq807x/config-default
-index 66d44a56b1..dbc0ad7281 100644
+index 9b1266383f..9b7203c0a1 100644
 --- a/target/linux/qualcommax/ipq807x/config-default
 +++ b/target/linux/qualcommax/ipq807x/config-default
 @@ -1,6 +1,10 @@
@@ -29,6 +29,3 @@ index 66d44a56b1..dbc0ad7281 100644
  CONFIG_DT_IDLE_GENPD=y
  CONFIG_IPQ_CMN_PLL=y
  CONFIG_IPQ_GCC_8074=y
--- 
-2.56.1
-

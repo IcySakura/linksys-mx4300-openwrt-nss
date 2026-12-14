@@ -1,22 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 13:35:20 -0800
-Subject: [PATCH] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM and
- C2C
+Subject: [PATCH 7/7] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
+ and C2C
 
 ---
  .../nss-wifi-drv/files/nss-wifi.flowtable     |   13 +-
  .../kernel/nss-wifi-drv/files/nss-wifi.init   |   11 +
  package/kernel/nss-wifi-drv/src/Makefile      |    6 +-
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
- package/kernel/nss-wifi-drv/src/nss_flow.c    |   48 +-
+ package/kernel/nss-wifi-drv/src/nss_flow.c    |   50 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |   19 +-
  package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2309 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   45 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
  .../linux/qualcommax/ipq807x/config-default   |    1 +
- 11 files changed, 2482 insertions(+), 23 deletions(-)
+ 11 files changed, 2484 insertions(+), 23 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -83,7 +83,7 @@ index 13f156d63d..927fb8e1c1 100644
  ccflags-y += -I$(src)/include
  ccflags-y += -DCONFIG_NSS_WIFI_DRV=1
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index 3ff8978e3d..d422512cde 100644
+index 588b0a0c00..ea4c9a0171 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
 @@ -37,6 +37,7 @@
@@ -94,7 +94,7 @@ index 3ff8978e3d..d422512cde 100644
  
  /* Core control registers, in the "nphys" range. */
  #define NSS_CORE_RESET_CTRL		0x0004
-@@ -483,8 +484,10 @@ static void nss_core_halt(struct nss_core *core)
+@@ -558,8 +559,10 @@ static void nss_core_halt(struct nss_core *core)
  	if (peer)
  		WRITE_ONCE(peer->c2c_ready, false);
  
@@ -106,7 +106,7 @@ index 3ff8978e3d..d422512cde 100644
  
  	if (core->id == 0)
  		qca_ppe_fw_carrier_set(core->conduit, NULL);
-@@ -1221,8 +1224,8 @@ static void nss_core_restart(struct work_struct *work)
+@@ -1296,8 +1299,8 @@ static void nss_core_restart(struct work_struct *work)
  			ret = nss_core_boot(core);
  	if (!ret && READ_ONCE(core->running)) {
  		nss_c2c_try_setup();
@@ -117,7 +117,7 @@ index 3ff8978e3d..d422512cde 100644
  	}
  	/* After a fault the radios' interfaces are registered with the dead
  	 * instance; after a WLAN reset they are about to register again.
-@@ -1282,8 +1285,8 @@ static int nss_boot_set(void *data, u64 val)
+@@ -1352,8 +1355,8 @@ static int nss_boot_set(void *data, u64 val)
  
  	nss_c2c_try_setup();
  
@@ -128,7 +128,7 @@ index 3ff8978e3d..d422512cde 100644
  
  	if (core->id == 0) {
  		nss_phys_arm_ports(core);
-@@ -1746,6 +1749,13 @@ static int nss_crypto_show(struct seq_file *s, void *unused)
+@@ -1816,6 +1819,13 @@ static int nss_crypto_show(struct seq_file *s, void *unused)
  }
  DEFINE_SHOW_ATTRIBUTE(nss_crypto);
  
@@ -142,7 +142,7 @@ index 3ff8978e3d..d422512cde 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -1970,9 +1980,12 @@ static int nss_probe(struct platform_device *pdev)
+@@ -2039,9 +2049,12 @@ static int nss_probe(struct platform_device *pdev)
  	debugfs_create_file("load", 0400, core->debugfs, core, &nss_load_fops);
  	debugfs_create_file("c2c", 0600, core->debugfs, core, &nss_c2c_fops);
  
@@ -156,7 +156,7 @@ index 3ff8978e3d..d422512cde 100644
  
  	if (core->id == 0) {
  		debugfs_create_file("wifili_start", 0400, core->debugfs, core,
-@@ -2063,12 +2076,18 @@ static int __init nss_module_init(void)
+@@ -2131,12 +2144,18 @@ static int __init nss_module_init(void)
  	if (ret)
  		goto mc;
  
@@ -176,7 +176,7 @@ index 3ff8978e3d..d422512cde 100644
  redir:
  	nss_redir_exit();
  mc:
-@@ -2083,6 +2102,7 @@ module_init(nss_module_init);
+@@ -2151,6 +2170,7 @@ module_init(nss_module_init);
  static void __exit nss_module_exit(void)
  {
  	platform_driver_unregister(&nss_driver);
@@ -185,10 +185,10 @@ index 3ff8978e3d..d422512cde 100644
  	nss_wifili_me_exit();
  	nss_mesh_exit();
 diff --git a/package/kernel/nss-wifi-drv/src/nss_flow.c b/package/kernel/nss-wifi-drv/src/nss_flow.c
-index 024394658f..6b184c82b0 100644
+index 3583b58957..c404a20aaa 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_flow.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_flow.c
-@@ -37,6 +37,7 @@
+@@ -38,6 +38,7 @@
  #include <net/pkt_cls.h>
  
  #include "nss_drv.h"
@@ -196,7 +196,7 @@ index 024394658f..6b184c82b0 100644
  
  /* Clamp the priority to the range the egress queues express; a higher value
   * selects no distinct queue. The shipped PPE flow back end bounds the same
-@@ -111,6 +112,7 @@ struct nss_flow_entry {
+@@ -112,6 +113,7 @@ struct nss_flow_entry {
  	bool v6;
  	bool installed;
  	bool bridged;
@@ -204,7 +204,7 @@ index 024394658f..6b184c82b0 100644
  	struct nss_flow_pppoe *pppoe;
  	enum flow_offload_tuple_dir pppoe_dir;	/* the side that is PPPoE */
  	u64 lastused;
-@@ -285,6 +287,11 @@ int nss_flow_ifnum(struct nss_core *core, int ifindex, u32 *mtu)
+@@ -303,6 +305,11 @@ int nss_flow_ifnum(struct nss_core *core, int ifindex, u32 *mtu)
  
  	guard(rcu)();
  
@@ -216,7 +216,7 @@ index 024394658f..6b184c82b0 100644
  	/* A mesh device is bound to two nodes; flows go to the one that
  	 * builds the mesh header.
  	 */
-@@ -334,7 +341,8 @@ static bool nss_flow_is_wireless(int ifindex)
+@@ -352,7 +359,8 @@ static bool nss_flow_is_wireless(int ifindex)
   */
  static bool nss_flow_is_ours(int ifindex)
  {
@@ -226,7 +226,7 @@ index 024394658f..6b184c82b0 100644
  }
  
  /* Why an offer was not taken, and the detail nss_flow_reject_at() records. */
-@@ -443,6 +451,20 @@ static int nss_flow_parse_dir(struct nss_core *core, struct nss_flow_dir *d,
+@@ -461,6 +469,20 @@ static int nss_flow_parse_dir(struct nss_core *core, struct nss_flow_dir *d,
  			ether_addr_copy(eth.h_source, out->dev_addr);
  	}
  
@@ -247,7 +247,7 @@ index 024394658f..6b184c82b0 100644
  	if (!is_valid_ether_addr(eth.h_dest))
  		return nss_flow_refuse(w, NSS_FLOW_REJECT_NO_MAC, -EOPNOTSUPP, 0);
  
-@@ -932,6 +954,11 @@ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
+@@ -950,6 +972,11 @@ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
  
  static void nss_flow_withdraw(struct nss_core *core, struct nss_flow_entry *e)
  {
@@ -259,7 +259,7 @@ index 024394658f..6b184c82b0 100644
  	if (!e->installed)
  		return;
  
-@@ -1075,6 +1102,20 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
+@@ -1148,6 +1175,20 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
  		goto drop;
  	}
  
@@ -280,22 +280,25 @@ index 024394658f..6b184c82b0 100644
  	ret = e->v6 ? nss_flow_send_v6(core, e, flow->ct, &fw_err) :
  		      nss_flow_send_v4(core, e, flow->ct, &fw_err);
  	if (ret) {
-@@ -1291,12 +1332,14 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
- 		    (m4->msg.conn_stats.reason != NSS_IPV4_RULE_SYNC_REASON_FLUSH &&
- 		     m4->msg.conn_stats.reason != NSS_IPV4_RULE_SYNC_REASON_EVICT))
+@@ -1398,6 +1439,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+ 		    reason != NSS_IPV4_RULE_SYNC_REASON_EVICT &&
+ 		    reason != NSS_IPV4_RULE_SYNC_REASON_DESTROY)
  			return;
-+		nss_ipsec_outer_evict_v4(&m4->msg.conn_stats);
- 	} else if (iface == NSS_INTERFACE_IPV6) {
- 		if (ncm->type != NSS_IPV6_RX_CONN_STATS_SYNC_MSG ||
- 		    len < offsetofend(struct nss_ipv6_msg, msg.conn_stats) ||
- 		    (m6->msg.conn_stats.reason != NSS_IPV6_RULE_SYNC_REASON_FLUSH &&
- 		     m6->msg.conn_stats.reason != NSS_IPV6_RULE_SYNC_REASON_EVICT))
++		if (reason != NSS_IPV4_RULE_SYNC_REASON_DESTROY)
++			nss_ipsec_outer_evict_v4(&m4->msg.conn_stats);
+ 		fp = m4->msg.conn_stats.flow_rx_packet_count;
+ 		fb = m4->msg.conn_stats.flow_rx_byte_count;
+ 		rp = m4->msg.conn_stats.return_rx_packet_count;
+@@ -1412,6 +1455,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+ 		    reason != NSS_IPV6_RULE_SYNC_REASON_EVICT &&
+ 		    reason != NSS_IPV6_RULE_SYNC_REASON_DESTROY)
  			return;
-+		nss_ipsec_outer_evict_v6(&m6->msg.conn_stats);
- 	} else {
- 		return;
- 	}
-@@ -1559,7 +1602,8 @@ static int nss_flow_indr_cb(struct net_device *dev, struct Qdisc *sch,
++		if (reason != NSS_IPV6_RULE_SYNC_REASON_DESTROY)
++			nss_ipsec_outer_evict_v6(&m6->msg.conn_stats);
+ 		fp = m6->msg.conn_stats.flow_rx_packet_count;
+ 		fb = m6->msg.conn_stats.flow_rx_byte_count;
+ 		rp = m6->msg.conn_stats.return_rx_packet_count;
+@@ -1717,7 +1762,8 @@ static int nss_flow_indr_cb(struct net_device *dev, struct Qdisc *sch,
  			    void *type_data, void *data,
  			    void (*cleanup)(struct flow_block_cb *block_cb))
  {
@@ -306,7 +309,7 @@ index 024394658f..6b184c82b0 100644
  
  	return nss_flow_block(dev, type_data, sch, data, cleanup);
 diff --git a/package/kernel/nss-wifi-drv/src/nss_fw.h b/package/kernel/nss-wifi-drv/src/nss_fw.h
-index 1b3759bd42..6c780b79ed 100644
+index e3ebaf0fb0..5f5bdbd223 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_fw.h
 +++ b/package/kernel/nss-wifi-drv/src/nss_fw.h
 @@ -66,6 +66,11 @@ enum nss_dynamic_interface_type {
@@ -321,8 +324,8 @@ index 1b3759bd42..6c780b79ed 100644
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFILI_EXTERNAL0 = 61,
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFILI_EXTERNAL1 = 62,
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
-@@ -163,9 +168,10 @@ struct nss_accel_mode_cfg {
- #define NSS_IPV4_RULE_SYNC_REASON_EVICT		2
+@@ -164,9 +169,10 @@ struct nss_accel_mode_cfg {
+ #define NSS_IPV4_RULE_SYNC_REASON_DESTROY	3
  #define NSS_IPV4_DR_NO_CONNECTION_ENTRY_ERROR	5
  
 -#define NSS_IPV4_RULE_CREATE_FLAG_NO_SEQ_CHECK	0x01
@@ -335,8 +338,8 @@ index 1b3759bd42..6c780b79ed 100644
  
  #define NSS_IPV4_RULE_CREATE_CONN_VALID		0x001
  #define NSS_IPV4_RULE_CREATE_TCP_VALID		0x002
-@@ -195,9 +201,10 @@ struct nss_accel_mode_cfg {
- #define NSS_IPV6_RULE_SYNC_REASON_EVICT		2
+@@ -197,9 +203,10 @@ struct nss_accel_mode_cfg {
+ #define NSS_IPV6_RULE_SYNC_REASON_DESTROY	3
  #define NSS_IPV6_DR_NO_CONNECTION_ENTRY_ERROR	5
  
 -#define NSS_IPV6_RULE_CREATE_FLAG_NO_SEQ_CHECK	0x01
@@ -2786,7 +2789,7 @@ index c77cc43908..43075e864c 100644
  				    nss_data_recv(core, napi, desc, skb))
  					goto next;
 diff --git a/target/linux/qualcommax/ipq807x/config-default b/target/linux/qualcommax/ipq807x/config-default
-index 70cd220c7e..14d81576e5 100644
+index 9b7203c0a1..704020832b 100644
 --- a/target/linux/qualcommax/ipq807x/config-default
 +++ b/target/linux/qualcommax/ipq807x/config-default
 @@ -13,6 +13,7 @@ CONFIG_MDIO_GPIO=y
@@ -2795,5 +2798,5 @@ index 70cd220c7e..14d81576e5 100644
  CONFIG_MTD_UBI_NVMEM=y
 +CONFIG_NETFILTER_EGRESS=y
  CONFIG_NET_DSA_QCA8K=y
- CONFIG_NET_DSA_TAG_QCA=y
  CONFIG_NET_DSA_TAG_QCA_8021Q=y
+ CONFIG_NET_REDIRECT=y

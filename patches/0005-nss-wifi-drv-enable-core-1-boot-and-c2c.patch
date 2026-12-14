@@ -1,20 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 13:18:42 -0800
-Subject: [PATCH] nss-wifi-drv: enable NSS Core 1 boot and C2C pairing
+Subject: [PATCH 5/7] nss-wifi-drv: enable NSS Core 1 boot and C2C pairing
 
 Enable the &nss1 DT node on Linksys MX4300 and extend nss-wifi-drv to support booting Core 1 independently of Core 0 (without touching EDMA, PPE, or Wi-Fi), with per-core buffer pool sizing, locked shared misc_reset updates, and automatic bidirectional C2C queue pairing plus /sys/kernel/debug/<core>/c2c diagnostics.
 ---
- package/kernel/nss-wifi-drv/src/nss_core.c    | 508 +++++++++++++-----
+ package/kernel/nss-wifi-drv/src/nss_core.c    | 513 +++++++++++++-----
  package/kernel/nss-wifi-drv/src/nss_drv.h     |  23 +-
  package/kernel/nss-wifi-drv/src/nss_meminfo.c |   5 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |   3 +
  package/kernel/nss-wifi-drv/src/nss_ring.c    |  45 +-
- .../linux/qualcommax/dts/ipq8174-mx4300.dts   |   9 +
- 6 files changed, 462 insertions(+), 131 deletions(-)
+ .../linux/qualcommax/dts/ipq8174-mx4300.dts   |   7 +
+ 6 files changed, 458 insertions(+), 138 deletions(-)
 
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index c2d7f95e5e..aa95a7a5ab 100644
+index 5a26166101..769cca0cf4 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
 @@ -42,10 +42,26 @@
@@ -44,7 +44,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  /* The core reaches its peripherals through a fixed aperture, and may fetch
   * instructions only from the window the image is linked into. Both are
   * properties of how the firmware was built.
-@@ -384,32 +400,39 @@ static void nss_edma_reset_work(struct work_struct *work)
+@@ -459,32 +475,39 @@ static void nss_edma_reset_work(struct work_struct *work)
  	nss_edma_settle(container_of(work, struct nss_core, edma_reset));
  }
  
@@ -93,7 +93,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  
  	/* Hold the core while its address configuration is written, so it
  	 * cannot fetch from a window it has not been given yet.
-@@ -449,31 +472,33 @@ static void nss_core_release(struct nss_core *core)
+@@ -524,31 +547,33 @@ static void nss_core_release(struct nss_core *core)
   */
  static void nss_core_halt(struct nss_core *core)
  {
@@ -135,7 +135,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  
  	/* Wait out any message or frame already past its running check: the
  	 * rings and the lent table go below.
-@@ -483,23 +508,27 @@ static void nss_core_halt(struct nss_core *core)
+@@ -558,23 +583,27 @@ static void nss_core_halt(struct nss_core *core)
  		core->msg.lost = false;
  	}
  	synchronize_net();
@@ -167,16 +167,16 @@ index c2d7f95e5e..aa95a7a5ab 100644
 -	/* The core is in reset by now, so the block may be reset under it,
 -	 * and a later boot starts from the same place this one did.
 -	 */
--	schedule_work(&core->edma_reset);
+-	queue_work(system_dfl_wq, &core->edma_reset);
 +		/* The core is in reset by now, so the block may be reset under
 +		 * it, and a later boot starts from the same place this one did.
 +		 */
-+		schedule_work(&core->edma_reset);
++		queue_work(system_dfl_wq, &core->edma_reset);
 +	}
  
  	nss_pbuf_pool_free(core);
  	nss_mem_free_all(core);
-@@ -527,24 +556,38 @@ static void nss_core_halt(struct nss_core *core)
+@@ -602,24 +631,38 @@ static void nss_core_halt(struct nss_core *core)
   */
  static unsigned int nss_pool_size = 16384;
  module_param_named(pool_size, nss_pool_size, uint, 0644);
@@ -223,7 +223,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  }
  
  #define NSS_N2H_RPS_CFG			1
-@@ -595,7 +638,7 @@ static int nss_pool_set(struct nss_core *core, u32 payloads)
+@@ -670,7 +713,7 @@ static int nss_pool_set(struct nss_core *core, u32 payloads)
  
  	wm.cm.interface = NSS_INTERFACE_N2H;
  	wm.cm.type = NSS_N2H_SET_WATER_MARK;
@@ -232,7 +232,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  	wm.high_water = cpu_to_be32(payloads);
  
  	/* Recorded before the message goes out, because this is the first one
-@@ -659,10 +702,11 @@ static void nss_accel_in_core(struct nss_core *core)
+@@ -734,10 +777,11 @@ static void nss_accel_in_core(struct nss_core *core)
  static void nss_pool_configure(struct nss_core *core)
  {
  	struct nss_n2h_payload_info p = {};
@@ -246,7 +246,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  
  	p.cm.interface = NSS_INTERFACE_N2H;
  	p.cm.type = NSS_N2H_GET_WATER_MARK;
-@@ -696,7 +740,11 @@ struct nss_n2h_buf_pool {
+@@ -771,7 +815,11 @@ struct nss_n2h_buf_pool {
  
  static unsigned int nss_pbuf_bytes = 3100000;
  module_param_named(pbuf_bytes, nss_pbuf_bytes, uint, 0644);
@@ -259,7 +259,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  
  void nss_pbuf_pool_free(struct nss_core *core)
  {
-@@ -890,6 +938,98 @@ void nss_core_load_notify(struct nss_core *core, const struct nss_cmn_msg *ncm,
+@@ -965,6 +1013,98 @@ void nss_core_load_notify(struct nss_core *core, const struct nss_cmn_msg *ncm,
  	core->load_samples++;
  }
  
@@ -358,7 +358,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  static int nss_core_boot(struct nss_core *core)
  {
  	int ret;
-@@ -899,8 +1039,8 @@ static int nss_core_boot(struct nss_core *core)
+@@ -974,8 +1114,8 @@ static int nss_core_boot(struct nss_core *core)
  	if (core->loaded)
  		return -EBUSY;
  
@@ -369,7 +369,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  		dev_err(core->dev, "EDMA not reset since a core last ran\n");
  		return -EAGAIN;
  	}
-@@ -909,9 +1049,11 @@ static int nss_core_boot(struct nss_core *core)
+@@ -984,9 +1124,11 @@ static int nss_core_boot(struct nss_core *core)
  	 * a rebuild of the conduit's rings before that resets the block under
  	 * it. The claim holds until the halt.
  	 */
@@ -384,7 +384,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  
  	ret = nss_clocks_enable(core);
  	if (ret)
-@@ -934,10 +1076,12 @@ static int nss_core_boot(struct nss_core *core)
+@@ -1009,10 +1151,12 @@ static int nss_core_boot(struct nss_core *core)
  	if (ret)
  		goto free;
  
@@ -399,7 +399,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  	nss_log_shadow_start(core);
  
  	/* A boot that timed out and was then answered leaves the completion
-@@ -955,29 +1099,36 @@ static int nss_core_boot(struct nss_core *core)
+@@ -1030,29 +1174,36 @@ static int nss_core_boot(struct nss_core *core)
  		return -ETIMEDOUT;
  	}
  
@@ -453,7 +453,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  
  	return 0;
  
-@@ -986,7 +1137,8 @@ free:
+@@ -1061,7 +1212,8 @@ free:
  clk:
  	clk_bulk_disable_unprepare(NSS_CLK_OWN, &core->clks[NSS_CLK_FABRIC]);
  release:
@@ -463,7 +463,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  
  	return ret;
  }
-@@ -1011,7 +1163,8 @@ void nss_core_stop(struct nss_core *core)
+@@ -1086,7 +1238,8 @@ void nss_core_stop(struct nss_core *core)
  void nss_core_fault(struct nss_core *core)
  {
  	core->running = false;
@@ -471,9 +471,9 @@ index c2d7f95e5e..aa95a7a5ab 100644
 +	if (core->id == 0)
 +		qca_edma_cpu_queues_to_host(core->conduit);
  	core->faulted = true;
- 	schedule_work(&core->restart);
+ 	queue_work(system_dfl_wq, &core->restart);
  }
-@@ -1048,28 +1201,35 @@ static void nss_core_restart(struct work_struct *work)
+@@ -1123,28 +1276,35 @@ static void nss_core_restart(struct work_struct *work)
  		/* The radios still hold buffers the dead core lent them, so
  		 * the WLAN driver's reset halts it, and resumes it after.
  		 */
@@ -516,8 +516,8 @@ index c2d7f95e5e..aa95a7a5ab 100644
 +		nss_phys_arm_ports(core);
  }
  
- static void nss_phys_work(struct work_struct *work)
-@@ -1086,7 +1246,7 @@ static int nss_boot_set(void *data, u64 val)
+ static int nss_boot_set(void *data, u64 val)
+@@ -1156,7 +1316,7 @@ static int nss_boot_set(void *data, u64 val)
  	WRITE_ONCE(core->up, val);
  
  	if (!val) {
@@ -526,7 +526,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  		    !wait_var_event_timeout(&core->loaded,
  					    !READ_ONCE(core->loaded),
  					    NSS_HALT_TIMEOUT)) {
-@@ -1101,19 +1261,25 @@ static int nss_boot_set(void *data, u64 val)
+@@ -1171,19 +1331,25 @@ static int nss_boot_set(void *data, u64 val)
  
  		scoped_guard(mutex, &core->lock)
  			nss_core_halt(core);
@@ -557,7 +557,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  
  	return 0;
  }
-@@ -1202,6 +1368,20 @@ static int nss_rx_show(struct seq_file *s, void *unused)
+@@ -1272,6 +1438,20 @@ static int nss_rx_show(struct seq_file *s, void *unused)
  		   atomic64_read(&core->rx_desync));
  	seq_printf(s, "tx returned twice: %llu\n", core->tx_dup);
  
@@ -578,7 +578,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  	for (i = 0; i < core->ext_seen; i++) {
  		const struct nss_ext_seen *e = &core->ext[i];
  		int w;
-@@ -1490,6 +1670,65 @@ static const struct attribute_group nss_sysfs_group = {
+@@ -1560,6 +1740,65 @@ static const struct attribute_group nss_sysfs_group = {
  	.attrs = nss_sysfs_attrs,
  };
  
@@ -644,17 +644,24 @@ index c2d7f95e5e..aa95a7a5ab 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -1610,6 +1849,9 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1679,14 +1918,8 @@ static int nss_probe(struct platform_device *pdev)
  	ret = of_property_read_u32(dev->of_node, "qcom,id", &core->id);
  	if (ret)
  		return dev_err_probe(dev, ret, "no qcom,id\n");
+-
+-	/* The Wi-Fi instances, the flow table, multicast and the redirect
+-	 * pairs are bound to one core in module-wide state, the EDMA claim
+-	 * and reset are per block, and core 0's image carries every node
+-	 * type they use. A second core would take them all from core 0.
+-	 */
+-	if (core->id)
+-		return dev_err_probe(dev, -ENODEV, "core %u is not driven\n",
 +	if (core->id >= NSS_MAX_CORES)
 +		return dev_err_probe(dev, -EINVAL, "unsupported core id %u\n",
-+				     core->id);
+ 				     core->id);
  
  	ret = of_property_read_u32(dev->of_node, "qcom,load-addr", &load_addr);
- 	if (ret)
-@@ -1621,7 +1863,11 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1699,7 +1932,11 @@ static int nss_probe(struct platform_device *pdev)
  		return dev_err_probe(dev, ret, "no qcom,max-frequency\n");
  	core->core_rate = rate;
  
@@ -667,7 +674,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  	if (IS_ERR(core->nphys))
  		return PTR_ERR(core->nphys);
  
-@@ -1671,21 +1917,30 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1749,21 +1986,30 @@ static int nss_probe(struct platform_device *pdev)
  		return dev_err_probe(dev, -ERANGE,
  				     "load address is outside the region\n");
  
@@ -707,7 +714,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  
  	core->debugfs = debugfs_create_dir(dev_name(dev), NULL);
  	debugfs_create_file("boot", 0600, core->debugfs, core, &nss_boot_fops);
-@@ -1694,27 +1949,30 @@ static int nss_probe(struct platform_device *pdev)
+@@ -1772,27 +2018,30 @@ static int nss_probe(struct platform_device *pdev)
  	debugfs_create_file("msg_probe", 0400, core->debugfs, core,
  			    &nss_probe_fops);
  	debugfs_create_file("rx", 0400, core->debugfs, core, &nss_rx_fops);
@@ -758,7 +765,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  
  	return 0;
  }
-@@ -1723,21 +1981,29 @@ static void nss_remove(struct platform_device *pdev)
+@@ -1801,20 +2050,28 @@ static void nss_remove(struct platform_device *pdev)
  {
  	struct nss_core *core = platform_get_drvdata(pdev);
  
@@ -782,13 +789,11 @@ index c2d7f95e5e..aa95a7a5ab 100644
 +		nss_wifili_halted(core);
  	cancel_work_sync(&core->restart);
  	complete_all(&core->resumed);
--	flush_work(&core->arm);
 -	flush_work(&core->edma_reset);
 -	/* After the halt, which forgets the bound core's node pairs. */
 -	nss_redir_bind(NULL);
 -	dev_put(core->conduit);
 +	if (core->id == 0) {
-+		flush_work(&core->arm);
 +		flush_work(&core->edma_reset);
 +		/* After the halt, which forgets the bound core's node pairs. */
 +		nss_redir_bind(NULL);
@@ -798,7 +803,7 @@ index c2d7f95e5e..aa95a7a5ab 100644
  }
  
 diff --git a/package/kernel/nss-wifi-drv/src/nss_drv.h b/package/kernel/nss-wifi-drv/src/nss_drv.h
-index 658ccffbf1..b4d8f32c97 100644
+index 52f2e61d79..e86688f3d2 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_drv.h
 +++ b/package/kernel/nss-wifi-drv/src/nss_drv.h
 @@ -71,7 +71,9 @@
@@ -849,7 +854,7 @@ index 658ccffbf1..b4d8f32c97 100644
  	void __iomem *qgic;
  	void __iomem *imem;
  	void __iomem *misc_reset;
-@@ -476,6 +488,12 @@ struct nss_core {
+@@ -475,6 +487,12 @@ struct nss_core {
  	u32 load_samples;
  	u32 load_max_inst;
  
@@ -862,7 +867,7 @@ index 658ccffbf1..b4d8f32c97 100644
  	struct clk_bulk_data clks[];
  };
  
-@@ -489,8 +507,11 @@ void nss_pbuf_pool_free(struct nss_core *core);
+@@ -488,8 +506,11 @@ void nss_pbuf_pool_free(struct nss_core *core);
  void nss_core_stop(struct nss_core *core);
  void nss_core_fault(struct nss_core *core);
  void nss_core_resume(struct nss_core *core);
@@ -1040,10 +1045,10 @@ index ada234ef6b..b81c6abffa 100644
  		goto err;
  
 diff --git a/target/linux/qualcommax/dts/ipq8174-mx4300.dts b/target/linux/qualcommax/dts/ipq8174-mx4300.dts
-index 356c0f8773..23db9e25ef 100644
+index c5e111dd8b..eeddb89789 100644
 --- a/target/linux/qualcommax/dts/ipq8174-mx4300.dts
 +++ b/target/linux/qualcommax/dts/ipq8174-mx4300.dts
-@@ -316,6 +316,15 @@
+@@ -316,6 +316,13 @@
  	qcom,calibration-variant = "Linksys-MX4200v1";
  };
  
@@ -1051,8 +1056,6 @@ index 356c0f8773..23db9e25ef 100644
 +	qcom,low-frequency = <187200000>;
 +	qcom,mid-frequency = <748800000>;
 +	qcom,max-frequency = <1689600000>;
-+	mx-supply = <&nss_dummy_reg>;
-+	npu-supply = <&nss_dummy_reg>;
 +	status = "okay";
 +};
 +
