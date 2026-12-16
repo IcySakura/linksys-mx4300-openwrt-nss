@@ -11,9 +11,24 @@ generic vs 9.1 Gbit/s with the extensions; AES-GCM 6.0 Gbit/s and
 AES-CBC + HMAC-SHA256 3.3 Gbit/s. Used by the kernel's own crypto users
 (IPsec, WPA3 management frame protection, dm-crypt, ...).
 ---
+ target/linux/qualcommax/ipq807x/config-7.3     | 3 +++
  target/linux/qualcommax/ipq807x/config-default | 4 ++++
- 1 file changed, 4 insertions(+)
+ 2 files changed, 7 insertions(+)
 
+diff --git a/target/linux/qualcommax/ipq807x/config-7.3 b/target/linux/qualcommax/ipq807x/config-7.3
+index ff738548b7..1c2d67ff49 100644
+--- a/target/linux/qualcommax/ipq807x/config-7.3
++++ b/target/linux/qualcommax/ipq807x/config-7.3
+@@ -1,6 +1,9 @@
+ CONFIG_AQUANTIA_PHY=y
+ CONFIG_ARM_QCOM_CPUFREQ_NVMEM=y
+ CONFIG_CRC_ITU_T=y
++CONFIG_CRYPTO_AES_ARM64_CE_BLK=y
++CONFIG_CRYPTO_AES_ARM64_CE_CCM=y
++CONFIG_CRYPTO_GHASH_ARM64_CE=y
+ CONFIG_GPIO_WATCHDOG=y
+ # CONFIG_GPIO_WATCHDOG_ARCH_INITCALL is not set
+ CONFIG_I2C_QUP=y
 diff --git a/target/linux/qualcommax/ipq807x/config-default b/target/linux/qualcommax/ipq807x/config-default
 index 9b1266383f..9b7203c0a1 100644
 --- a/target/linux/qualcommax/ipq807x/config-default

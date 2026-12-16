@@ -5,21 +5,35 @@ Subject: [PATCH 7/7] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
  and C2C
 
 ---
+ package/kernel/nss-wifi-drv/Makefile          |    1 +
  .../nss-wifi-drv/files/nss-wifi.flowtable     |   13 +-
  .../kernel/nss-wifi-drv/files/nss-wifi.init   |   11 +
  package/kernel/nss-wifi-drv/src/Makefile      |    6 +-
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
  package/kernel/nss-wifi-drv/src/nss_flow.c    |   50 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |   19 +-
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2488 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2445 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   45 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
+ target/linux/qualcommax/ipq807x/config-7.3    |    1 +
  .../linux/qualcommax/ipq807x/config-default   |    1 +
- 11 files changed, 2663 insertions(+), 23 deletions(-)
+ 13 files changed, 2622 insertions(+), 23 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
+diff --git a/package/kernel/nss-wifi-drv/Makefile b/package/kernel/nss-wifi-drv/Makefile
+index 75f8687c6e..9b36a5301c 100644
+--- a/package/kernel/nss-wifi-drv/Makefile
++++ b/package/kernel/nss-wifi-drv/Makefile
+@@ -14,6 +14,7 @@ define KernelPackage/nss-wifi-drv
+   TITLE:=NSS firmware host driver for the Wi-Fi data plane
+   DEPENDS:=@(TARGET_qualcommax_ipq807x||TARGET_qualcommax_ipq60xx) \
+ 	+nss-firmware +kmod-nft-bridge
++  KCONFIG:=CONFIG_NETFILTER_EGRESS=y
+   FILES:=$(PKG_BUILD_DIR)/nss-wifi-drv.ko
+ endef
+ 
 diff --git a/package/kernel/nss-wifi-drv/files/nss-wifi.flowtable b/package/kernel/nss-wifi-drv/files/nss-wifi.flowtable
 index e5a8dac4ab..b47ac438b9 100644
 --- a/package/kernel/nss-wifi-drv/files/nss-wifi.flowtable
@@ -354,10 +368,10 @@ index e3ebaf0fb0..5f5bdbd223 100644
  #define NSS_IPV6_RULE_CREATE_TCP_VALID		0x002
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..4f9de2b448
+index 0000000000..cc800e2fb0
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,2488 @@
+@@ -0,0 +1,2445 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -426,6 +440,9 @@ index 0000000000..4f9de2b448
 +}
 +
 +#if IS_ENABLED(CONFIG_XFRM)
++#if !IS_ENABLED(CONFIG_NETFILTER_EGRESS)
++#error "nss_ipsec requires CONFIG_NETFILTER_EGRESS to intercept flowtable egress on xfrm0"
++#endif
 +
 +/* nss_ipsec_cmn wire protocol (matches firmware 12.5 nss_ipsec_cmn.h). */
 +#define NSS_IPSEC_CMN_FLAG_IPV6		BIT(0)
@@ -688,12 +705,8 @@ index 0000000000..4f9de2b448
 +	u32 outer_if_c1;
 +	bool ready;
 +	bool km_registered;
-+#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
 +	struct nf_hook_ops egress_ops;
 +	bool egress_registered;
-+#else
-+	bool nf_registered;
-+#endif
 +
 +	struct net_device __rcu *xfrm_dev;
 +	int xfrm_ifindex;
@@ -1891,6 +1904,10 @@ index 0000000000..4f9de2b448
 +			dst = ip6_route_output(&init_net, NULL, &fl6_rt);
 +			if (IS_ERR(dst))
 +				return NF_ACCEPT;
++			if (dst->error) {
++				dst_release(dst);
++				return NF_ACCEPT;
++			}
 +			dst_owned = true;
 +		}
 +	} else {
@@ -1924,7 +1941,6 @@ index 0000000000..4f9de2b448
 +	return NF_STOLEN;
 +}
 +
-+#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
 +/* Intercept every packet leaving xfrm0 — local, routed, and software flowtable
 + * fastpath — before xfrmi_xmit() so Core 1 owns 100% of ESP sequence numbers.
 + */
@@ -1933,31 +1949,6 @@ index 0000000000..4f9de2b448
 +{
 +	return nss_ipsec_xmit_steal(skb, state->out, skb->protocol);
 +}
-+#else
-+static unsigned int nss_ipsec_postrouting(void *priv, struct sk_buff *skb,
-+					  const struct nf_hook_state *state)
-+{
-+	__be16 proto = (state->pf == NFPROTO_IPV4) ? htons(ETH_P_IP) :
-+		       (state->pf == NFPROTO_IPV6) ? htons(ETH_P_IPV6) : 0;
-+
-+	return nss_ipsec_xmit_steal(skb, state->out, proto);
-+}
-+
-+static const struct nf_hook_ops nss_ipsec_nf_ops[] = {
-+	{
-+		.hook = nss_ipsec_postrouting,
-+		.pf = NFPROTO_IPV4,
-+		.hooknum = NF_INET_POST_ROUTING,
-+		.priority = NF_IP_PRI_LAST,
-+	},
-+	{
-+		.hook = nss_ipsec_postrouting,
-+		.pf = NFPROTO_IPV6,
-+		.hooknum = NF_INET_POST_ROUTING,
-+		.priority = NF_IP6_PRI_LAST,
-+	},
-+};
-+#endif
 +
 +/* IPsec exception receive handler (Core 0 or Core 1 N2H rings). */
 +bool nss_ipsec_recv(struct nss_core *core, struct napi_struct *napi,
@@ -2463,20 +2454,17 @@ index 0000000000..4f9de2b448
 +
 +	old = rcu_replace_pointer(nss_ipsec.xfrm_dev, dev, true);
 +	if (old != dev) {
-+#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
 +		if (nss_ipsec.egress_registered) {
 +			nf_unregister_net_hook(&init_net,
 +					       &nss_ipsec.egress_ops);
 +			nss_ipsec.egress_registered = false;
 +		}
-+#endif
 +		dev_hold(dev);
 +		WRITE_ONCE(nss_ipsec.xfrm_ifindex, dev->ifindex);
 +		if (old)
 +			dev_put(old);
 +	}
 +
-+#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
 +	if (!nss_ipsec.egress_registered) {
 +		nss_ipsec.egress_ops = (struct nf_hook_ops){
 +			.hook = nss_ipsec_egress,
@@ -2488,7 +2476,6 @@ index 0000000000..4f9de2b448
 +		if (!nf_register_net_hook(&init_net, &nss_ipsec.egress_ops))
 +			nss_ipsec.egress_registered = true;
 +	}
-+#endif
 +}
 +
 +static void nss_ipsec_xfrm_dev_unbind(struct net_device *dev)
@@ -2499,12 +2486,10 @@ index 0000000000..4f9de2b448
 +	if (cur != dev)
 +		return;
 +
-+#if IS_ENABLED(CONFIG_NETFILTER_EGRESS)
 +	if (nss_ipsec.egress_registered) {
 +		nf_unregister_net_hook(&init_net, &nss_ipsec.egress_ops);
 +		nss_ipsec.egress_registered = false;
 +	}
-+#endif
 +	WRITE_ONCE(nss_ipsec.xfrm_ifindex, 0);
 +	rcu_assign_pointer(nss_ipsec.xfrm_dev, NULL);
 +	synchronize_rcu();
@@ -2637,14 +2622,6 @@ index 0000000000..4f9de2b448
 +	nss_ipsec.outer_if_c1 = NSS_INTERFACE_WITH_COREID(1, nss_ipsec.outer_if);
 +	nss_ipsec.core = core;
 +
-+#if !IS_ENABLED(CONFIG_NETFILTER_EGRESS)
-+	ret = nf_register_net_hooks(&init_net, nss_ipsec_nf_ops,
-+				    ARRAY_SIZE(nss_ipsec_nf_ops));
-+	if (ret)
-+		goto err_mdata_outer;
-+	nss_ipsec.nf_registered = true;
-+#endif
-+
 +	xfrm_register_km(&nss_ipsec_km);
 +	nss_ipsec.km_registered = true;
 +	WRITE_ONCE(nss_ipsec.ready, true);
@@ -2698,13 +2675,6 @@ index 0000000000..4f9de2b448
 +		xfrm_unregister_km(&nss_ipsec_km);
 +		nss_ipsec.km_registered = false;
 +	}
-+#if !IS_ENABLED(CONFIG_NETFILTER_EGRESS)
-+	if (nss_ipsec.nf_registered) {
-+		nf_unregister_net_hooks(&init_net, nss_ipsec_nf_ops,
-+					ARRAY_SIZE(nss_ipsec_nf_ops));
-+		nss_ipsec.nf_registered = false;
-+	}
-+#endif
 +
 +	list_for_each_entry_safe(f, ftmp, &nss_ipsec.flows, node) {
 +		list_del(&f->node);
@@ -2740,8 +2710,9 @@ index 0000000000..4f9de2b448
 +
 +	rcu_read_lock();
 +	xdev = rcu_dereference(nss_ipsec.xfrm_dev);
-+	seq_printf(s, "xfrm_dev: %s (ifindex %d)\n",
-+		   xdev ? xdev->name : "none", nss_ipsec.xfrm_ifindex);
++	seq_printf(s, "xfrm_dev: %s (ifindex %d, egress %u)\n",
++		   xdev ? xdev->name : "none", nss_ipsec.xfrm_ifindex,
++		   nss_ipsec.egress_registered);
 +	rcu_read_unlock();
 +
 +	seq_printf(s, "fw_inner_tx: %llu pkts %llu bytes  fw_outer_rx: %llu pkts %llu bytes\n",
@@ -2967,6 +2938,18 @@ index c77cc43908..43075e864c 100644
  				    nss_mesh_recv(core, napi, desc, skb) ||
  				    nss_data_recv(core, napi, desc, skb))
  					goto next;
+diff --git a/target/linux/qualcommax/ipq807x/config-7.3 b/target/linux/qualcommax/ipq807x/config-7.3
+index 1c2d67ff49..b639f104a7 100644
+--- a/target/linux/qualcommax/ipq807x/config-7.3
++++ b/target/linux/qualcommax/ipq807x/config-7.3
+@@ -16,6 +16,7 @@ CONFIG_MDIO_GPIO=y
+ # CONFIG_MFD_HI6421_SPMI is not set
+ CONFIG_MFD_SPMI_PMIC=y
+ CONFIG_MTD_UBI_NVMEM=y
++CONFIG_NETFILTER_EGRESS=y
+ CONFIG_NET_DSA_QCA8K=y
+ CONFIG_NET_DSA_TAG_QCA_8021Q=y
+ CONFIG_NET_REDIRECT=y
 diff --git a/target/linux/qualcommax/ipq807x/config-default b/target/linux/qualcommax/ipq807x/config-default
 index 9b7203c0a1..704020832b 100644
 --- a/target/linux/qualcommax/ipq807x/config-default
