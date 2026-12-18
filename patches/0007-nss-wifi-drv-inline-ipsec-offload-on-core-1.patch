@@ -10,15 +10,15 @@ Subject: [PATCH 7/7] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
  .../kernel/nss-wifi-drv/files/nss-wifi.init   |   11 +
  package/kernel/nss-wifi-drv/src/Makefile      |    6 +-
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
- package/kernel/nss-wifi-drv/src/nss_flow.c    |   50 +-
+ package/kernel/nss-wifi-drv/src/nss_flow.c    |  121 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |   19 +-
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2445 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2583 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   45 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
  target/linux/qualcommax/ipq807x/config-7.3    |    1 +
  .../linux/qualcommax/ipq807x/config-default   |    1 +
- 13 files changed, 2622 insertions(+), 23 deletions(-)
+ 13 files changed, 2797 insertions(+), 57 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -199,7 +199,7 @@ index 588b0a0c00..ea4c9a0171 100644
  	nss_wifili_me_exit();
  	nss_mesh_exit();
 diff --git a/package/kernel/nss-wifi-drv/src/nss_flow.c b/package/kernel/nss-wifi-drv/src/nss_flow.c
-index 3583b58957..c404a20aaa 100644
+index 3583b58957..ed745b3a5b 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_flow.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_flow.c
 @@ -38,6 +38,7 @@
@@ -261,19 +261,93 @@ index 3583b58957..c404a20aaa 100644
  	if (!is_valid_ether_addr(eth.h_dest))
  		return nss_flow_refuse(w, NSS_FLOW_REJECT_NO_MAC, -EOPNOTSUPP, 0);
  
-@@ -950,6 +972,11 @@ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
+@@ -950,43 +972,51 @@ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
  
  static void nss_flow_withdraw(struct nss_core *core, struct nss_flow_entry *e)
  {
+-	if (!e->installed)
+-		return;
+-
+-	if (e->v6) {
+-		struct nss_ipv6_msg *m __free(kfree) =
+-			kzalloc(sizeof(*m), GFP_KERNEL);
+-
+-		if (!m)
+-			return;
+-		m->msg.rule_destroy.tuple = e->t6;
+-		m->cm.interface = NSS_INTERFACE_IPV6;
+-		m->cm.type = NSS_IPV6_TX_DESTROY_RULE_MSG;
+-		/* A connection the firmware already dropped is gone either way. */
+-		if (nss_msg_send_quiet(core, m, offsetof(struct nss_ipv6_msg, msg) +
+-					   sizeof(m->msg.rule_destroy)) &&
+-		    m->cm.error != NSS_IPV6_DR_NO_CONNECTION_ENTRY_ERROR)
+-			dev_warn_ratelimited(core->dev,
+-					     "v6 rule destroy refused: error %u\n",
+-					     m->cm.error);
+-	} else {
+-		struct nss_ipv4_msg *m __free(kfree) =
+-			kzalloc(sizeof(*m), GFP_KERNEL);
++	if (e->installed) {
++		if (e->v6) {
++			struct nss_ipv6_msg *m __free(kfree) =
++				kzalloc(sizeof(*m), GFP_KERNEL);
++
++			if (m) {
++				m->msg.rule_destroy.tuple = e->t6;
++				m->cm.interface = NSS_INTERFACE_IPV6;
++				m->cm.type = NSS_IPV6_TX_DESTROY_RULE_MSG;
++				/* A connection the firmware already dropped is gone either way. */
++				if (nss_msg_send_quiet(core, m, offsetof(struct nss_ipv6_msg, msg) +
++							   sizeof(m->msg.rule_destroy)) &&
++				    m->cm.error != NSS_IPV6_DR_NO_CONNECTION_ENTRY_ERROR)
++					dev_warn_ratelimited(core->dev,
++							     "v6 rule destroy refused: error %u\n",
++							     m->cm.error);
++			}
++		} else {
++			struct nss_ipv4_msg *m __free(kfree) =
++				kzalloc(sizeof(*m), GFP_KERNEL);
++
++			if (m) {
++				m->msg.rule_destroy.tuple = e->t4;
++				m->cm.interface = NSS_INTERFACE_IPV4;
++				m->cm.type = NSS_IPV4_TX_DESTROY_RULE_MSG;
++				if (nss_msg_send_quiet(core, m, offsetof(struct nss_ipv4_msg, msg) +
++							   sizeof(m->msg.rule_destroy)) &&
++				    m->cm.error != NSS_IPV4_DR_NO_CONNECTION_ENTRY_ERROR)
++					dev_warn_ratelimited(core->dev,
++							     "v4 rule destroy refused: error %u\n",
++							     m->cm.error);
++			}
++		}
+ 
+-		if (!m)
+-			return;
+-		m->msg.rule_destroy.tuple = e->t4;
+-		m->cm.interface = NSS_INTERFACE_IPV4;
+-		m->cm.type = NSS_IPV4_TX_DESTROY_RULE_MSG;
+-		if (nss_msg_send_quiet(core, m, offsetof(struct nss_ipv4_msg, msg) +
+-					   sizeof(m->msg.rule_destroy)) &&
+-		    m->cm.error != NSS_IPV4_DR_NO_CONNECTION_ENTRY_ERROR)
+-			dev_warn_ratelimited(core->dev,
+-					     "v4 rule destroy refused: error %u\n",
+-					     m->cm.error);
++		e->installed = false;
+ 	}
+ 
+-	e->installed = false;
++	/* Tear down Core 1's inner IPsec flow only after Core 0's NAT/routing
++	 * rule is gone, so Core 0 cannot send already-DNATted packets to Core 1
++	 * after its inner flow has been removed.
++	 */
 +	if (e->ipsec) {
 +		nss_ipsec_flow_del(e->flow);
 +		e->ipsec = false;
 +	}
-+
- 	if (!e->installed)
- 		return;
+ }
  
-@@ -1148,6 +1175,20 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
+ /* The receive poll may still be adding a record to the connection. */
+@@ -1148,6 +1178,20 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
  		goto drop;
  	}
  
@@ -294,7 +368,7 @@ index 3583b58957..c404a20aaa 100644
  	ret = e->v6 ? nss_flow_send_v6(core, e, flow->ct, &fw_err) :
  		      nss_flow_send_v4(core, e, flow->ct, &fw_err);
  	if (ret) {
-@@ -1398,6 +1439,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+@@ -1398,6 +1442,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
  		    reason != NSS_IPV4_RULE_SYNC_REASON_EVICT &&
  		    reason != NSS_IPV4_RULE_SYNC_REASON_DESTROY)
  			return;
@@ -303,7 +377,7 @@ index 3583b58957..c404a20aaa 100644
  		fp = m4->msg.conn_stats.flow_rx_packet_count;
  		fb = m4->msg.conn_stats.flow_rx_byte_count;
  		rp = m4->msg.conn_stats.return_rx_packet_count;
-@@ -1412,6 +1455,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+@@ -1412,6 +1458,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
  		    reason != NSS_IPV6_RULE_SYNC_REASON_EVICT &&
  		    reason != NSS_IPV6_RULE_SYNC_REASON_DESTROY)
  			return;
@@ -312,7 +386,7 @@ index 3583b58957..c404a20aaa 100644
  		fp = m6->msg.conn_stats.flow_rx_packet_count;
  		fb = m6->msg.conn_stats.flow_rx_byte_count;
  		rp = m6->msg.conn_stats.return_rx_packet_count;
-@@ -1717,7 +1762,8 @@ static int nss_flow_indr_cb(struct net_device *dev, struct Qdisc *sch,
+@@ -1717,7 +1765,8 @@ static int nss_flow_indr_cb(struct net_device *dev, struct Qdisc *sch,
  			    void *type_data, void *data,
  			    void (*cleanup)(struct flow_block_cb *block_cb))
  {
@@ -368,10 +442,10 @@ index e3ebaf0fb0..5f5bdbd223 100644
  #define NSS_IPV6_RULE_CREATE_TCP_VALID		0x002
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..cc800e2fb0
+index 0000000000..60d79c2519
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,2445 @@
+@@ -0,0 +1,2583 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -678,11 +752,21 @@ index 0000000000..cc800e2fb0
 +	struct xfrm_state *x;
 +};
 +
++/* Shared Core 1 inner flow entry, keyed by 3-tuple (ip_ver, protocol,
++ * src_ip, dest_ip) because NSS ipsec_cmn inner flows ignore L4 ports.
++ * Refcounted across all Core 0 5-tuple connections sharing this 3-tuple.
++ */
 +struct nss_ipsec_inner_flow {
 +	struct list_head node;
-+	unsigned long key;
 +	struct nss_ipsec_cmn_flow_tuple flow_tuple;
 +	struct nss_ipsec_cmn_sa_tuple sa_tuple;
++	u32 ref;
++};
++
++struct nss_ipsec_flow_ref {
++	struct list_head node;
++	unsigned long key;
++	struct nss_ipsec_inner_flow *flow;
 +};
 +
 +struct nss_ipsec_recent_sa {
@@ -714,6 +798,7 @@ index 0000000000..cc800e2fb0
 +	struct list_head sas;
 +	struct list_head outer_rules;
 +	struct list_head flows;
++	struct list_head flow_refs;
 +	struct nss_ipsec_recent_sa recent[NSS_IPSEC_RECENT_SA_MAX];
 +	u32 recent_idx;
 +	struct work_struct sync_work;
@@ -2012,6 +2097,32 @@ index 0000000000..cc800e2fb0
 +					skb_reserve(skb, desc->payload_offs);
 +					skb_put(skb, desc->payload_len);
 +					skb->protocol = eth_type_trans(skb, dev);
++					/* An inner flow miss from Core 0 arrives here
++					 * already DNATted to the VPN client IP. Never
++					 * inject it back onto wan (which triggers an
++					 * INVALID TCP RST): steal and encap via mdata.
++					 */
++					{
++						struct net_device *xdev;
++
++						xdev = rcu_dereference_bh(nss_ipsec.xfrm_dev);
++						if (xdev &&
++						    (skb->protocol == htons(ETH_P_IP) ||
++						     skb->protocol == htons(ETH_P_IPV6))) {
++							unsigned int verdict;
++
++							verdict = nss_ipsec_xmit_steal(skb, xdev,
++										       skb->protocol);
++							if (verdict == NF_STOLEN) {
++								nss_ipsec.outer_except_rx++;
++								return true;
++							}
++							if (verdict == NF_DROP) {
++								dev_kfree_skb_any(skb);
++								return true;
++							}
++						}
++					}
 +					dev_sw_netstats_rx_add(dev, desc->payload_len);
 +					nss_ipsec.outer_except_rx++;
 +					napi_gro_receive(napi, skb);
@@ -2282,10 +2393,12 @@ index 0000000000..cc800e2fb0
 +	else
 +		return false;
 +
++	/* NSS ipsec_cmn matches inner flows on the 3-tuple (src_ip, dest_ip,
++	 * protocol) and ignores L4 ports; leave ports zeroed so host refcounting
++	 * matches firmware lookup and destroy semantics.
++	 */
 +	memset(ft, 0, sizeof(*ft));
 +	ft->protocol = protocol;
-+	ft->src_port = ntohs(t->dst.u.all);
-+	ft->dst_port = ntohs(t->src.u.all);
 +
 +	if (!v6) {
 +		struct rtable *rt;
@@ -2325,6 +2438,10 @@ index 0000000000..cc800e2fb0
 +		dst = ip6_route_output(&init_net, NULL, &fl6_rt);
 +		if (IS_ERR(dst))
 +			return false;
++		if (dst->error) {
++			dst_release(dst);
++			return false;
++		}
 +	}
 +
 +	if (!nss_ipsec_lookup_encap_sa(&fl, dst, st, false)) {
@@ -2340,6 +2457,14 @@ index 0000000000..cc800e2fb0
 +{
 +	struct nss_core *core = nss_ipsec.core;
 +	struct nss_ipsec_cmn_msg *m __free(kfree) = NULL;
++	struct nss_ipsec_flow_ref *r, *rtmp;
++
++	list_for_each_entry_safe(r, rtmp, &nss_ipsec.flow_refs, node) {
++		if (r->flow == f) {
++			list_del(&r->node);
++			kfree(r);
++		}
++	}
 +
 +	list_del(&f->node);
 +
@@ -2359,11 +2484,50 @@ index 0000000000..cc800e2fb0
 +	kfree(f);
 +}
 +
++static int nss_ipsec_inner_flow_create_fw(struct nss_ipsec_cmn_flow_tuple *ft,
++					  struct nss_ipsec_cmn_sa_tuple *st)
++{
++	struct nss_ipsec_cmn_msg *m __free(kfree) = kzalloc(sizeof(*m), GFP_KERNEL);
++	int ret;
++
++	if (!m)
++		return -ENOMEM;
++
++	m->msg.flow.flow_tuple = *ft;
++	m->msg.flow.sa_tuple = *st;
++
++	ret = nss_ipsec_msg_send_quiet(nss_ipsec.core, nss_ipsec.inner_if,
++				       NSS_IPSEC_CMN_MSG_FLOW_CREATE, m,
++				       sizeof(m->msg.flow));
++	if (ret && m->cm.error == NSS_IPSEC_CMN_MSG_ERROR_FLOW_DUP) {
++		memset(m, 0, sizeof(*m));
++		m->msg.flow.flow_tuple = *ft;
++		m->msg.flow.sa_tuple = *st;
++		nss_ipsec_msg_send_quiet(nss_ipsec.core, nss_ipsec.inner_if,
++					 NSS_IPSEC_CMN_MSG_FLOW_DESTROY, m,
++					 sizeof(m->msg.flow));
++		memset(m, 0, sizeof(*m));
++		m->msg.flow.flow_tuple = *ft;
++		m->msg.flow.sa_tuple = *st;
++		ret = nss_ipsec_msg_send(nss_ipsec.core, nss_ipsec.inner_if,
++					 NSS_IPSEC_CMN_MSG_FLOW_CREATE, m,
++					 sizeof(m->msg.flow));
++	}
++	if (ret)
++		dev_warn_ratelimited(nss_ipsec.core->dev,
++				     "ipsec: inner FLOW_CREATE v%u proto %u failed: %d (err %u)\n",
++				     ft->ip_ver, ft->protocol, ret, m->cm.error);
++
++	return ret;
++}
++
 +int nss_ipsec_flow_add(unsigned long key, struct nf_conn *ct, bool v6,
 +		       u8 protocol, int orig_ifindex, int reply_ifindex)
 +{
-+	struct nss_ipsec_cmn_msg *m __free(kfree) = NULL;
-+	struct nss_ipsec_inner_flow *f, *old, *tmp;
++	struct nss_ipsec_cmn_flow_tuple ft;
++	struct nss_ipsec_cmn_sa_tuple st;
++	struct nss_ipsec_inner_flow *f, *existing = NULL;
++	struct nss_ipsec_flow_ref *r, *rtmp;
 +	int ret;
 +
 +	if (!nss_ipsec_owns(orig_ifindex) && !nss_ipsec_owns(reply_ifindex))
@@ -2374,72 +2538,103 @@ index 0000000000..cc800e2fb0
 +	if (!nss_ipsec.ready || !nss_ipsec.core || !nss_ipsec.core->running)
 +		return -ENODEV;
 +
++	if (!nss_ipsec_build_inner_flow(ct, v6, protocol, orig_ifindex,
++					reply_ifindex, &ft, &st))
++		return -ENOENT;
++
++	list_for_each_entry_safe(r, rtmp, &nss_ipsec.flow_refs, node) {
++		if (r->key != key)
++			continue;
++		if (!memcmp(&r->flow->flow_tuple, &ft, sizeof(ft)) &&
++		    nss_ipsec_sa_match(&r->flow->sa_tuple, &st))
++			return 0;
++		f = r->flow;
++		list_del(&r->node);
++		kfree(r);
++		if (f->ref && --f->ref == 0)
++			nss_ipsec_inner_flow_remove_locked(f);
++	}
++
++	list_for_each_entry(f, &nss_ipsec.flows, node) {
++		if (!memcmp(&f->flow_tuple, &ft, sizeof(ft))) {
++			existing = f;
++			break;
++		}
++	}
++
++	r = kzalloc(sizeof(*r), GFP_KERNEL);
++	if (!r)
++		return -ENOMEM;
++
++	if (existing) {
++		if (!nss_ipsec_sa_match(&existing->sa_tuple, &st)) {
++			struct nss_ipsec_cmn_msg *dm __free(kfree) =
++				kzalloc(sizeof(*dm), GFP_KERNEL);
++
++			if (dm) {
++				dm->msg.flow.flow_tuple = existing->flow_tuple;
++				dm->msg.flow.sa_tuple = existing->sa_tuple;
++				if (!nss_ipsec_msg_send_quiet(nss_ipsec.core,
++							      nss_ipsec.inner_if,
++							      NSS_IPSEC_CMN_MSG_FLOW_DESTROY,
++							      dm, sizeof(dm->msg.flow)))
++					nss_ipsec.flow_destroys++;
++			}
++			ret = nss_ipsec_inner_flow_create_fw(&ft, &st);
++			if (ret) {
++				kfree(r);
++				return ret;
++			}
++			existing->sa_tuple = st;
++			nss_ipsec.flow_creates++;
++		}
++		existing->ref++;
++		r->key = key;
++		r->flow = existing;
++		list_add_tail(&r->node, &nss_ipsec.flow_refs);
++		return 0;
++	}
++
 +	f = kzalloc(sizeof(*f), GFP_KERNEL);
-+	m = kzalloc(sizeof(*m), GFP_KERNEL);
-+	if (!f || !m) {
-+		kfree(f);
++	if (!f) {
++		kfree(r);
 +		return -ENOMEM;
 +	}
 +
-+	if (!nss_ipsec_build_inner_flow(ct, v6, protocol, orig_ifindex,
-+					reply_ifindex, &f->flow_tuple,
-+					&f->sa_tuple)) {
-+		kfree(f);
-+		return -ENOENT;
-+	}
-+
-+	list_for_each_entry_safe(old, tmp, &nss_ipsec.flows, node) {
-+		if (old->key == key ||
-+		    !memcmp(&old->flow_tuple, &f->flow_tuple,
-+			    sizeof(f->flow_tuple)))
-+			nss_ipsec_inner_flow_remove_locked(old);
-+	}
-+
-+	f->key = key;
-+	m->msg.flow.flow_tuple = f->flow_tuple;
-+	m->msg.flow.sa_tuple = f->sa_tuple;
-+
-+	ret = nss_ipsec_msg_send_quiet(nss_ipsec.core, nss_ipsec.inner_if,
-+				       NSS_IPSEC_CMN_MSG_FLOW_CREATE, m,
-+				       sizeof(m->msg.flow));
-+	if (ret && m->cm.error == NSS_IPSEC_CMN_MSG_ERROR_FLOW_DUP) {
-+		memset(m, 0, sizeof(*m));
-+		m->msg.flow.flow_tuple = f->flow_tuple;
-+		m->msg.flow.sa_tuple = f->sa_tuple;
-+		nss_ipsec_msg_send_quiet(nss_ipsec.core, nss_ipsec.inner_if,
-+					 NSS_IPSEC_CMN_MSG_FLOW_DESTROY, m,
-+					 sizeof(m->msg.flow));
-+		memset(m, 0, sizeof(*m));
-+		m->msg.flow.flow_tuple = f->flow_tuple;
-+		m->msg.flow.sa_tuple = f->sa_tuple;
-+		ret = nss_ipsec_msg_send(nss_ipsec.core, nss_ipsec.inner_if,
-+					 NSS_IPSEC_CMN_MSG_FLOW_CREATE, m,
-+					 sizeof(m->msg.flow));
-+	}
++	ret = nss_ipsec_inner_flow_create_fw(&ft, &st);
 +	if (ret) {
-+		dev_warn_ratelimited(nss_ipsec.core->dev,
-+				     "ipsec: inner FLOW_CREATE v%u proto %u failed: %d (err %u)\n",
-+				     f->flow_tuple.ip_ver,
-+				     f->flow_tuple.protocol, ret, m->cm.error);
 +		kfree(f);
++		kfree(r);
 +		return ret;
 +	}
 +
++	f->flow_tuple = ft;
++	f->sa_tuple = st;
++	f->ref = 1;
 +	list_add_tail(&f->node, &nss_ipsec.flows);
 +	nss_ipsec.flow_creates++;
++
++	r->key = key;
++	r->flow = f;
++	list_add_tail(&r->node, &nss_ipsec.flow_refs);
 +
 +	return 0;
 +}
 +
 +void nss_ipsec_flow_del(unsigned long key)
 +{
-+	struct nss_ipsec_inner_flow *f, *tmp;
++	struct nss_ipsec_flow_ref *r, *tmp;
 +
 +	guard(mutex)(&nss_ipsec_lock);
 +
-+	list_for_each_entry_safe(f, tmp, &nss_ipsec.flows, node) {
-+		if (f->key == key) {
-+			nss_ipsec_inner_flow_remove_locked(f);
++	list_for_each_entry_safe(r, tmp, &nss_ipsec.flow_refs, node) {
++		if (r->key == key) {
++			struct nss_ipsec_inner_flow *f = r->flow;
++
++			list_del(&r->node);
++			kfree(r);
++			if (f->ref && --f->ref == 0)
++				nss_ipsec_inner_flow_remove_locked(f);
 +			break;
 +		}
 +	}
@@ -2660,6 +2855,7 @@ index 0000000000..cc800e2fb0
 +
 +void nss_ipsec_stop(struct nss_core *core)
 +{
++	struct nss_ipsec_flow_ref *r, *rtmp;
 +	struct nss_ipsec_inner_flow *f, *ftmp;
 +	struct nss_ipsec_sa *sa, *tmp;
 +
@@ -2674,6 +2870,11 @@ index 0000000000..cc800e2fb0
 +	if (nss_ipsec.km_registered) {
 +		xfrm_unregister_km(&nss_ipsec_km);
 +		nss_ipsec.km_registered = false;
++	}
++
++	list_for_each_entry_safe(r, rtmp, &nss_ipsec.flow_refs, node) {
++		list_del(&r->node);
++		kfree(r);
 +	}
 +
 +	list_for_each_entry_safe(f, ftmp, &nss_ipsec.flows, node) {
@@ -2732,9 +2933,19 @@ index 0000000000..cc800e2fb0
 +	seq_printf(s, "host: mdata_tx %llu drop %llu except_in %llu except_out %llu\n",
 +		   nss_ipsec.mdata_encap_tx, nss_ipsec.mdata_encap_drop,
 +		   nss_ipsec.inner_except_rx, nss_ipsec.outer_except_rx);
-+	seq_printf(s, "flows: create %llu destroy %llu outer_rules %llu\n",
-+		   nss_ipsec.flow_creates, nss_ipsec.flow_destroys,
-+		   nss_ipsec.outer_rules_pushed);
++	{
++		struct nss_ipsec_inner_flow *f;
++		struct nss_ipsec_flow_ref *fr;
++		u32 active = 0, refs = 0;
++
++		list_for_each_entry(f, &nss_ipsec.flows, node)
++			active++;
++		list_for_each_entry(fr, &nss_ipsec.flow_refs, node)
++			refs++;
++		seq_printf(s, "flows: create %llu destroy %llu active %u refs %u outer_rules %llu\n",
++			   nss_ipsec.flow_creates, nss_ipsec.flow_destroys,
++			   active, refs, nss_ipsec.outer_rules_pushed);
++	}
 +
 +	list_for_each_entry(sa, &nss_ipsec.sas, node) {
 +		int i;
@@ -2768,6 +2979,7 @@ index 0000000000..cc800e2fb0
 +	INIT_LIST_HEAD(&nss_ipsec.sas);
 +	INIT_LIST_HEAD(&nss_ipsec.outer_rules);
 +	INIT_LIST_HEAD(&nss_ipsec.flows);
++	INIT_LIST_HEAD(&nss_ipsec.flow_refs);
 +	INIT_WORK(&nss_ipsec.sync_work, nss_ipsec_reconcile);
 +
 +	ret = register_netdevice_notifier(&nss_ipsec_nb);
