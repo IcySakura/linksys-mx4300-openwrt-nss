@@ -12,13 +12,13 @@ Subject: [PATCH 7/7] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
  package/kernel/nss-wifi-drv/src/nss_flow.c    |  121 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |   19 +-
- package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2583 +++++++++++++++++
- package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   45 +
+ package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2605 +++++++++++++++++
+ package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   46 +
  package/kernel/nss-wifi-drv/src/nss_msg.c     |    9 +-
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
  target/linux/qualcommax/ipq807x/config-7.3    |    1 +
  .../linux/qualcommax/ipq807x/config-default   |    1 +
- 13 files changed, 2797 insertions(+), 57 deletions(-)
+ 13 files changed, 2820 insertions(+), 57 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
@@ -442,10 +442,10 @@ index e3ebaf0fb0..5f5bdbd223 100644
  #define NSS_IPV6_RULE_CREATE_TCP_VALID		0x002
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.c b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
 new file mode 100644
-index 0000000000..60d79c2519
+index 0000000000..9893879576
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.c
-@@ -0,0 +1,2583 @@
+@@ -0,0 +1,2605 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C).
 + *
@@ -794,6 +794,7 @@ index 0000000000..60d79c2519
 +
 +	struct net_device __rcu *xfrm_dev;
 +	int xfrm_ifindex;
++	u32 xfrm_mtu;
 +
 +	struct list_head sas;
 +	struct list_head outer_rules;
@@ -1192,6 +1193,11 @@ index 0000000000..60d79c2519
 +		dst = ip6_route_output(&init_net, NULL, &fl6);
 +		if (IS_ERR(dst))
 +			return PTR_ERR(dst);
++		if (dst->error) {
++			ret = dst->error;
++			dst_release(dst);
++			return ret;
++		}
 +
 +		wan_dev = dst->dev;
 +		wan_ifnum = nss_flow_ifnum(core0, wan_dev->ifindex, &wan_mtu);
@@ -2267,7 +2273,9 @@ index 0000000000..60d79c2519
 +		fl6.saddr = ip6h->saddr;
 +		fl6.daddr = ip6h->daddr;
 +		dst = ip6_route_output(&init_net, NULL, &fl6);
-+		if (IS_ERR(dst)) {
++		if (IS_ERR(dst) || dst->error) {
++			if (!IS_ERR(dst))
++				dst_release(dst);
 +			dev_kfree_skb_any(skb);
 +			return true;
 +		}
@@ -2366,10 +2374,13 @@ index 0000000000..60d79c2519
 +
 +int nss_ipsec_ifnum(int ifindex, u32 *mtu)
 +{
++	u32 dev_mtu;
++
 +	if (!nss_ipsec_owns(ifindex))
 +		return -ENODEV;
 +
-+	*mtu = NSS_IPSEC_INNER_MTU;
++	dev_mtu = READ_ONCE(nss_ipsec.xfrm_mtu);
++	*mtu = dev_mtu ? dev_mtu : NSS_IPSEC_INNER_MTU;
 +	return READ_ONCE(nss_ipsec.inner_if_c1);
 +}
 +
@@ -2656,8 +2667,11 @@ index 0000000000..60d79c2519
 +		}
 +		dev_hold(dev);
 +		WRITE_ONCE(nss_ipsec.xfrm_ifindex, dev->ifindex);
++		WRITE_ONCE(nss_ipsec.xfrm_mtu, dev->mtu);
 +		if (old)
 +			dev_put(old);
++	} else {
++		WRITE_ONCE(nss_ipsec.xfrm_mtu, dev->mtu);
 +	}
 +
 +	if (!nss_ipsec.egress_registered) {
@@ -2686,6 +2700,7 @@ index 0000000000..60d79c2519
 +		nss_ipsec.egress_registered = false;
 +	}
 +	WRITE_ONCE(nss_ipsec.xfrm_ifindex, 0);
++	WRITE_ONCE(nss_ipsec.xfrm_mtu, 0);
 +	rcu_assign_pointer(nss_ipsec.xfrm_dev, NULL);
 +	synchronize_rcu();
 +	dev_put(dev);
@@ -2706,6 +2721,13 @@ index 0000000000..60d79c2519
 +	case NETDEV_GOING_DOWN:
 +	case NETDEV_UNREGISTER:
 +		nss_ipsec_xfrm_dev_unbind(dev);
++		break;
++	case NETDEV_CHANGEMTU:
++		if (nss_ipsec_owns(dev->ifindex) &&
++		    READ_ONCE(nss_ipsec.xfrm_mtu) != dev->mtu) {
++			WRITE_ONCE(nss_ipsec.xfrm_mtu, dev->mtu);
++			nss_flow_withdraw_dev(dev);
++		}
 +		break;
 +	}
 +
@@ -2911,9 +2933,9 @@ index 0000000000..60d79c2519
 +
 +	rcu_read_lock();
 +	xdev = rcu_dereference(nss_ipsec.xfrm_dev);
-+	seq_printf(s, "xfrm_dev: %s (ifindex %d, egress %u)\n",
++	seq_printf(s, "xfrm_dev: %s (ifindex %d, mtu %u, egress %u)\n",
 +		   xdev ? xdev->name : "none", nss_ipsec.xfrm_ifindex,
-+		   nss_ipsec.egress_registered);
++		   READ_ONCE(nss_ipsec.xfrm_mtu), nss_ipsec.egress_registered);
 +	rcu_read_unlock();
 +
 +	seq_printf(s, "fw_inner_tx: %llu pkts %llu bytes  fw_outer_rx: %llu pkts %llu bytes\n",
@@ -3031,10 +3053,10 @@ index 0000000000..60d79c2519
 +#endif /* CONFIG_XFRM */
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ipsec.h b/package/kernel/nss-wifi-drv/src/nss_ipsec.h
 new file mode 100644
-index 0000000000..50d8b796a6
+index 0000000000..1f439f55fe
 --- /dev/null
 +++ b/package/kernel/nss-wifi-drv/src/nss_ipsec.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,46 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Inline IPsec offload on NSS Core 1 (nss_ipsec_cmn + EIP-197 + C2C). */
 +
@@ -3054,10 +3076,11 @@ index 0000000000..50d8b796a6
 +struct nf_conn;
 +struct napi_struct;
 +
-+/* MTU advertised to Core 0 for the IPsec inner interface so Core 0 hands full
-+ * inner packets to Core 1 without pre-fragmentation.
++/* Default MTU advertised to Core 0 for the IPsec inner interface; tracks
++ * xfrm_dev->mtu dynamically once bound so Core 0 exceptions oversized packets
++ * for PMTUD/fragmentation instead of letting Core 1 emit oversized ESP frames.
 + */
-+#define NSS_IPSEC_INNER_MTU	9000
++#define NSS_IPSEC_INNER_MTU	1360
 +
 +int nss_ipsec_init(void);
 +void nss_ipsec_exit(void);
