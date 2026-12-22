@@ -1449,6 +1449,7 @@ EOF
             home-split {
                 local_ts = $split_subnets
                 esp_proposals = $esp_props
+                replay_window = 384
                 rekey_time = $rekey_child
                 dpd_action = clear
                 updown = $UPDOWN_SCRIPT
@@ -1510,6 +1511,7 @@ EOF
             home-full {
                 local_ts = $full_ts
                 esp_proposals = $esp_props
+                replay_window = 384
                 rekey_time = $rekey_child
                 dpd_action = clear
                 updown = $UPDOWN_SCRIPT
@@ -1552,6 +1554,7 @@ EOF
             home-split {
                 local_ts = $split_subnets
                 esp_proposals = $esp_props
+                replay_window = 384
                 rekey_time = $rekey_child
                 dpd_action = clear
                 updown = $UPDOWN_SCRIPT
@@ -1589,6 +1592,7 @@ EOF
             home-full {
                 local_ts = $full_ts
                 esp_proposals = $esp_props
+                replay_window = 384
                 rekey_time = $rekey_child
                 dpd_action = clear
                 updown = $UPDOWN_SCRIPT
