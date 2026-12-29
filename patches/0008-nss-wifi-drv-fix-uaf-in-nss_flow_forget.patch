@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Myles Liu <lyx981mike@gmail.com>
+Date: Mon, 28 Dec 2026 20:14:02 -0800
+Subject: [PATCH] nss-wifi-drv: fix use-after-free in nss_flow_forget
+
+nss_flow_forget() queued the flow entry onto nss_flow_dying before calling nss_flow_withdraw(). While waiting for the firmware rule-destroy ack (or nss_ipsec_lock), NAPI could receive the DESTROY sync, dequeue the entry, and call call_rcu(nss_flow_free_rcu), causing nss_flow_forget() to dereference freed e->pppoe and crash in nss_flow_pppoe_put().
+
+Snapshot rule/IPsec/PPPoE state before publishing the entry to nss_flow_dying, coordinate early DESTROY sync ownership with destroy_seen under nss_flow_dying_lock, skip withdrawing entries during dying-list reaping, and call nss_ipsec_flow_del()/nss_flow_pppoe_put()/call_rcu() using only the snapshots.
+---
+ package/kernel/nss-wifi-drv/src/nss_flow.c | 134 ++++++++++++++-------
+ 1 file changed, 89 insertions(+), 45 deletions(-)
+
+diff --git a/package/kernel/nss-wifi-drv/src/nss_flow.c b/package/kernel/nss-wifi-drv/src/nss_flow.c
+index ed745b3a5b..2056355566 100644
+--- a/package/kernel/nss-wifi-drv/src/nss_flow.c
++++ b/package/kernel/nss-wifi-drv/src/nss_flow.c
+@@ -122,6 +122,7 @@ struct nss_flow_entry {
+ 	struct list_head dying;	/* on nss_flow_dying once withdrawn */
+ 	unsigned long dying_until;
+ 	bool withdrawing;	/* its destroy is waiting for the ack */
++	bool destroy_seen;	/* destroy sync arrived while withdrawing */
+ 	union {
+ 		struct nss_ipv4_5tuple t4;
+ 		struct nss_ipv6_5tuple t6;
+@@ -970,42 +971,48 @@ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
+ 	return ret;
+ }
+ 
+-static void nss_flow_withdraw(struct nss_core *core, struct nss_flow_entry *e)
++static void nss_flow_destroy_rule(struct nss_core *core, bool v6,
++				  const struct nss_ipv4_5tuple *t4,
++				  const struct nss_ipv6_5tuple *t6)
+ {
+-	if (e->installed) {
+-		if (e->v6) {
+-			struct nss_ipv6_msg *m __free(kfree) =
+-				kzalloc(sizeof(*m), GFP_KERNEL);
+-
+-			if (m) {
+-				m->msg.rule_destroy.tuple = e->t6;
+-				m->cm.interface = NSS_INTERFACE_IPV6;
+-				m->cm.type = NSS_IPV6_TX_DESTROY_RULE_MSG;
+-				/* A connection the firmware already dropped is gone either way. */
+-				if (nss_msg_send_quiet(core, m, offsetof(struct nss_ipv6_msg, msg) +
+-							   sizeof(m->msg.rule_destroy)) &&
+-				    m->cm.error != NSS_IPV6_DR_NO_CONNECTION_ENTRY_ERROR)
+-					dev_warn_ratelimited(core->dev,
+-							     "v6 rule destroy refused: error %u\n",
+-							     m->cm.error);
+-			}
+-		} else {
+-			struct nss_ipv4_msg *m __free(kfree) =
+-				kzalloc(sizeof(*m), GFP_KERNEL);
+-
+-			if (m) {
+-				m->msg.rule_destroy.tuple = e->t4;
+-				m->cm.interface = NSS_INTERFACE_IPV4;
+-				m->cm.type = NSS_IPV4_TX_DESTROY_RULE_MSG;
+-				if (nss_msg_send_quiet(core, m, offsetof(struct nss_ipv4_msg, msg) +
+-							   sizeof(m->msg.rule_destroy)) &&
+-				    m->cm.error != NSS_IPV4_DR_NO_CONNECTION_ENTRY_ERROR)
+-					dev_warn_ratelimited(core->dev,
+-							     "v4 rule destroy refused: error %u\n",
+-							     m->cm.error);
+-			}
++	if (v6) {
++		struct nss_ipv6_msg *m __free(kfree) =
++			kzalloc(sizeof(*m), GFP_KERNEL);
++
++		if (m) {
++			m->msg.rule_destroy.tuple = *t6;
++			m->cm.interface = NSS_INTERFACE_IPV6;
++			m->cm.type = NSS_IPV6_TX_DESTROY_RULE_MSG;
++			/* A connection the firmware already dropped is gone either way. */
++			if (nss_msg_send_quiet(core, m, offsetof(struct nss_ipv6_msg, msg) +
++						   sizeof(m->msg.rule_destroy)) &&
++			    m->cm.error != NSS_IPV6_DR_NO_CONNECTION_ENTRY_ERROR)
++				dev_warn_ratelimited(core->dev,
++						     "v6 rule destroy refused: error %u\n",
++						     m->cm.error);
+ 		}
++	} else {
++		struct nss_ipv4_msg *m __free(kfree) =
++			kzalloc(sizeof(*m), GFP_KERNEL);
++
++		if (m) {
++			m->msg.rule_destroy.tuple = *t4;
++			m->cm.interface = NSS_INTERFACE_IPV4;
++			m->cm.type = NSS_IPV4_TX_DESTROY_RULE_MSG;
++			if (nss_msg_send_quiet(core, m, offsetof(struct nss_ipv4_msg, msg) +
++						   sizeof(m->msg.rule_destroy)) &&
++			    m->cm.error != NSS_IPV4_DR_NO_CONNECTION_ENTRY_ERROR)
++				dev_warn_ratelimited(core->dev,
++						     "v4 rule destroy refused: error %u\n",
++						     m->cm.error);
++		}
++	}
++}
+ 
++static void nss_flow_withdraw(struct nss_core *core, struct nss_flow_entry *e)
++{
++	if (e->installed) {
++		nss_flow_destroy_rule(core, e->v6, &e->t4, &e->t6);
+ 		e->installed = false;
+ 	}
+ 
+@@ -1039,7 +1046,7 @@ static void nss_flow_dying_reap(bool all)
+ 
+ 	spin_lock_bh(&nss_flow_dying_lock);
+ 	list_for_each_entry_safe(e, tmp, &nss_flow_dying, dying)
+-		if (all || time_after(jiffies, e->dying_until))
++		if (all || (!e->withdrawing && time_after(jiffies, e->dying_until)))
+ 			list_move(&e->dying, &gone);
+ 	spin_unlock_bh(&nss_flow_dying_lock);
+ 
+@@ -1056,22 +1063,52 @@ static void nss_flow_dying_reap(bool all)
+  */
+ static void nss_flow_forget(struct nss_core *core, struct nss_flow_entry *e)
+ {
+-	bool wait = e->installed && e->ct;
++	struct nss_flow_pppoe *pppoe = e->pppoe;
++	unsigned long flow = e->flow;
++	bool ipsec = e->ipsec;
++	bool installed = e->installed;
++	bool wait = installed && e->ct;
++	bool free_now = !wait;
++	bool v6 = e->v6;
++	struct nss_ipv4_5tuple t4 = {};
++	struct nss_ipv6_5tuple t6 = {};
++
++	if (installed) {
++		if (v6)
++			t6 = e->t6;
++		else
++			t4 = e->t4;
++		e->installed = false;
++	}
++	e->ipsec = false;
++	e->pppoe = NULL;
+ 
+ 	rhashtable_remove_fast(&nss_flow_table, &e->node, nss_flow_ht_params);
+ 	nss_flow_dying_reap(false);
+ 	if (wait) {
+-		e->dying_until = jiffies + NSS_FLOW_DYING_TIME;
+-		WRITE_ONCE(e->withdrawing, true);
+ 		spin_lock_bh(&nss_flow_dying_lock);
++		e->dying_until = jiffies + NSS_FLOW_DYING_TIME;
++		e->withdrawing = true;
++		e->destroy_seen = false;
+ 		list_add_tail(&e->dying, &nss_flow_dying);
+ 		spin_unlock_bh(&nss_flow_dying_lock);
+ 	}
+-	nss_flow_withdraw(core, e);
+-	WRITE_ONCE(e->withdrawing, false);
+-	if (e->pppoe)
+-		nss_flow_pppoe_put(core, e->pppoe);
+-	if (!wait)
++	if (installed)
++		nss_flow_destroy_rule(core, v6, &t4, &t6);
++	if (wait) {
++		spin_lock_bh(&nss_flow_dying_lock);
++		e->withdrawing = false;
++		if (e->destroy_seen)
++			free_now = true;
++		else
++			e->dying_until = jiffies + NSS_FLOW_DYING_TIME;
++		spin_unlock_bh(&nss_flow_dying_lock);
++	}
++	if (ipsec)
++		nss_ipsec_flow_del(flow);
++	if (pppoe)
++		nss_flow_pppoe_put(core, pppoe);
++	if (free_now)
+ 		call_rcu(&e->rcu, nss_flow_free_rcu);
+ }
+ 
+@@ -1474,6 +1511,7 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+ 	 */
+ 	if (reason == NSS_IPV4_RULE_SYNC_REASON_DESTROY) {
+ 		struct nss_flow_entry *found = NULL;
++		bool early = false;
+ 
+ 		spin_lock(&nss_flow_dying_lock);
+ 		list_for_each_entry(e, &nss_flow_dying, dying)
+@@ -1482,15 +1520,21 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+ 			    nss_flow_is_v6(e, &m6->msg.conn_stats)) {
+ 				list_del(&e->dying);
+ 				found = e;
++				if (e->withdrawing) {
++					e->destroy_seen = true;
++					early = true;
++					nss_flow_credit(e, fp, fb, rp, rb);
++				}
+ 				break;
+ 			}
+ 		spin_unlock(&nss_flow_dying_lock);
+ 
+ 		if (found) {
+-			if (READ_ONCE(found->withdrawing))
++			if (early) {
+ 				nss_flow_destroy_early++;
+-			else
+-				nss_flow_destroy_late++;
++				return;
++			}
++			nss_flow_destroy_late++;
+ 			nss_flow_credit(found, fp, fb, rp, rb);
+ 			call_rcu(&found->rcu, nss_flow_free_rcu);
+ 			return;
+-- 
+2.98.0
+
