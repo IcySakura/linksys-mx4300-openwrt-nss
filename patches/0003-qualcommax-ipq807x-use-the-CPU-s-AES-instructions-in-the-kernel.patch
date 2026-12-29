@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Mon, 16 Nov 2026 22:43:39 -0800
-Subject: [PATCH 3/7] qualcommax: ipq807x: use the CPU's AES instructions in
+Subject: [PATCH 3/8] qualcommax: ipq807x: use the CPU's AES instructions in
  the kernel
 
 The Cortex-A53 cores have the ARMv8 Crypto Extensions, but the kernel was

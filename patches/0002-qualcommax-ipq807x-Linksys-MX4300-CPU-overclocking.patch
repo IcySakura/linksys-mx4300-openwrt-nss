@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Sun, 15 Nov 2026 19:34:39 -0800
-Subject: [PATCH 2/7] qualcommax: ipq807x: Linksys MX4300 CPU overclocking
+Subject: [PATCH 2/8] qualcommax: ipq807x: Linksys MX4300 CPU overclocking
  (boost, off by default)
 
 The IPQ8174's APSS PLL never runs faster than 1401.6 MHz (its multiplier

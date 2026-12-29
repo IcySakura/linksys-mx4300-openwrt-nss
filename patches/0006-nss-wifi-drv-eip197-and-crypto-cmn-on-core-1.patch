@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 13:24:03 -0800
-Subject: [PATCH 6/7] nss-wifi-drv: initialize EIP-197 and nss_crypto_cmn on
+Subject: [PATCH 6/8] nss-wifi-drv: initialize EIP-197 and nss_crypto_cmn on
  Core 1
 
 Add the MX4300 EIP-197 DT node (0x39880000, crypto clocks) and implement EIP-197 hardware initialization (reset, HIA/PE/FRC/TRC/FLUE setup, kernel CSPRNG seeding, ifpp/ipue/ofpp/opue firmware loading) and Core 1 nss_crypto_cmn context management with /sys/kernel/debug/39400000.nss/crypto diagnostics.
@@ -17,7 +17,7 @@ Add the MX4300 EIP-197 DT node (0x39880000, crypto clocks) and implement EIP-197
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_crypto.h
 
 diff --git a/package/kernel/nss-wifi-drv/src/Makefile b/package/kernel/nss-wifi-drv/src/Makefile
-index 75968008a3..13f156d63d 100644
+index 3c5e6d33c4..dee0549fb1 100644
 --- a/package/kernel/nss-wifi-drv/src/Makefile
 +++ b/package/kernel/nss-wifi-drv/src/Makefile
 @@ -1,8 +1,8 @@
@@ -25,18 +25,18 @@ index 75968008a3..13f156d63d 100644
  
 -nss-wifi-drv-objs := nss_bridge.o nss_core.o nss_flow.o nss_mc.o nss_meminfo.o \
 -		     nss_mesh.o nss_msg.o nss_phys.o nss_redir.o nss_ring.o \
--		     nss_wifili.o
+-		     nss_wifili.o nss_xlat.o
 +nss-wifi-drv-objs := nss_bridge.o nss_core.o nss_crypto.o nss_flow.o nss_mc.o \
 +		     nss_meminfo.o nss_mesh.o nss_msg.o nss_phys.o \
-+		     nss_redir.o nss_ring.o nss_wifili.o
++		     nss_redir.o nss_ring.o nss_wifili.o nss_xlat.o
  
  ccflags-y += -I$(src)/include
  ccflags-y += -DCONFIG_NSS_WIFI_DRV=1
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index 769cca0cf4..588b0a0c00 100644
+index c34a12aa1a..427861f766 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
-@@ -36,6 +36,7 @@
+@@ -35,6 +35,7 @@
  #include <linux/soc/qcom/qca_ppe.h>
  
  #include "nss_drv.h"
@@ -44,7 +44,7 @@ index 769cca0cf4..588b0a0c00 100644
  
  /* Core control registers, in the "nphys" range. */
  #define NSS_CORE_RESET_CTRL		0x0004
-@@ -557,6 +558,9 @@ static void nss_core_halt(struct nss_core *core)
+@@ -555,6 +556,9 @@ static void nss_core_halt(struct nss_core *core)
  	if (peer)
  		WRITE_ONCE(peer->c2c_ready, false);
  
@@ -54,7 +54,7 @@ index 769cca0cf4..588b0a0c00 100644
  	if (core->id == 0)
  		qca_ppe_fw_carrier_set(core->conduit, NULL);
  	writel(1, core->nphys + NSS_CORE_RESET_CTRL);
-@@ -1290,8 +1294,11 @@ static void nss_core_restart(struct work_struct *work)
+@@ -1341,8 +1345,11 @@ static void nss_core_restart(struct work_struct *work)
  	scoped_guard(mutex, &core->lock)
  		if (READ_ONCE(core->up) && !core->loaded)
  			ret = nss_core_boot(core);
@@ -67,7 +67,7 @@ index 769cca0cf4..588b0a0c00 100644
  	/* After a fault the radios' interfaces are registered with the dead
  	 * instance; after a WLAN reset they are about to register again.
  	 */
-@@ -1345,6 +1352,9 @@ static int nss_boot_set(void *data, u64 val)
+@@ -1396,6 +1403,9 @@ static int nss_boot_set(void *data, u64 val)
  
  	nss_c2c_try_setup();
  
@@ -77,7 +77,7 @@ index 769cca0cf4..588b0a0c00 100644
  	if (core->id == 0) {
  		nss_phys_arm_ports(core);
  		/* The radios' interfaces registered with the last instance. */
-@@ -1799,6 +1809,13 @@ static const struct file_operations nss_c2c_fops = {
+@@ -1777,6 +1787,13 @@ static const struct file_operations nss_c2c_fops = {
  	.release = single_release,
  };
  
@@ -91,8 +91,8 @@ index 769cca0cf4..588b0a0c00 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -2022,6 +2039,10 @@ static int nss_probe(struct platform_device *pdev)
- 	debugfs_create_file("load", 0400, core->debugfs, core, &nss_load_fops);
+@@ -2002,6 +2019,10 @@ static int nss_probe(struct platform_device *pdev)
+ 			    &nss_load_report_fops);
  	debugfs_create_file("c2c", 0600, core->debugfs, core, &nss_c2c_fops);
  
 +	if (core->id == 1)
@@ -1199,7 +1199,7 @@ index 0000000000..31880572c9
 +
 +#endif /* __NSS_CRYPTO_H */
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ring.c b/package/kernel/nss-wifi-drv/src/nss_ring.c
-index b81c6abffa..c77cc43908 100644
+index 2dba33e6fd..1854166510 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_ring.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_ring.c
 @@ -22,6 +22,7 @@
@@ -1210,7 +1210,7 @@ index b81c6abffa..c77cc43908 100644
  
  #define NSS_NAPI_WEIGHT		64
  #define NSS_REFILL_BATCH	64
-@@ -178,6 +179,7 @@ static void nss_notify_recv(struct nss_core *core,
+@@ -249,6 +250,7 @@ static void nss_notify_recv(struct nss_core *core,
  	nss_msg_census(ncm);
  	nss_core_load_notify(core, ncm, desc->payload_len);
  	nss_c2c_notify(core, ncm, desc->payload_len);

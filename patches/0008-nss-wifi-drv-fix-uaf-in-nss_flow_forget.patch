@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Mon, 28 Dec 2026 20:14:02 -0800
-Subject: [PATCH] nss-wifi-drv: fix use-after-free in nss_flow_forget
+Subject: [PATCH 8/8] nss-wifi-drv: fix use-after-free in nss_flow_forget
 
 nss_flow_forget() queued the flow entry onto nss_flow_dying before calling nss_flow_withdraw(). While waiting for the firmware rule-destroy ack (or nss_ipsec_lock), NAPI could receive the DESTROY sync, dequeue the entry, and call call_rcu(nss_flow_free_rcu), causing nss_flow_forget() to dereference freed e->pppoe and crash in nss_flow_pppoe_put().
 
@@ -11,7 +11,7 @@ Snapshot rule/IPsec/PPPoE state before publishing the entry to nss_flow_dying, c
  1 file changed, 89 insertions(+), 45 deletions(-)
 
 diff --git a/package/kernel/nss-wifi-drv/src/nss_flow.c b/package/kernel/nss-wifi-drv/src/nss_flow.c
-index ed745b3a5b..2056355566 100644
+index 62d52db79e..860e04952f 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_flow.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_flow.c
 @@ -122,6 +122,7 @@ struct nss_flow_entry {
@@ -22,7 +22,7 @@ index ed745b3a5b..2056355566 100644
  	union {
  		struct nss_ipv4_5tuple t4;
  		struct nss_ipv6_5tuple t6;
-@@ -970,42 +971,48 @@ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
+@@ -995,42 +996,48 @@ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
  	return ret;
  }
  
@@ -104,7 +104,7 @@ index ed745b3a5b..2056355566 100644
  		e->installed = false;
  	}
  
-@@ -1039,7 +1046,7 @@ static void nss_flow_dying_reap(bool all)
+@@ -1064,7 +1071,7 @@ static void nss_flow_dying_reap(bool all)
  
  	spin_lock_bh(&nss_flow_dying_lock);
  	list_for_each_entry_safe(e, tmp, &nss_flow_dying, dying)
@@ -113,7 +113,7 @@ index ed745b3a5b..2056355566 100644
  			list_move(&e->dying, &gone);
  	spin_unlock_bh(&nss_flow_dying_lock);
  
-@@ -1056,22 +1063,52 @@ static void nss_flow_dying_reap(bool all)
+@@ -1081,22 +1088,52 @@ static void nss_flow_dying_reap(bool all)
   */
  static void nss_flow_forget(struct nss_core *core, struct nss_flow_entry *e)
  {
@@ -174,7 +174,7 @@ index ed745b3a5b..2056355566 100644
  		call_rcu(&e->rcu, nss_flow_free_rcu);
  }
  
-@@ -1474,6 +1511,7 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+@@ -1501,6 +1538,7 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
  	 */
  	if (reason == NSS_IPV4_RULE_SYNC_REASON_DESTROY) {
  		struct nss_flow_entry *found = NULL;
@@ -182,7 +182,7 @@ index ed745b3a5b..2056355566 100644
  
  		spin_lock(&nss_flow_dying_lock);
  		list_for_each_entry(e, &nss_flow_dying, dying)
-@@ -1482,15 +1520,21 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+@@ -1509,15 +1547,21 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
  			    nss_flow_is_v6(e, &m6->msg.conn_stats)) {
  				list_del(&e->dying);
  				found = e;
@@ -207,6 +207,3 @@ index ed745b3a5b..2056355566 100644
  			nss_flow_credit(found, fp, fb, rp, rb);
  			call_rcu(&found->rcu, nss_flow_free_rcu);
  			return;
--- 
-2.98.0
-

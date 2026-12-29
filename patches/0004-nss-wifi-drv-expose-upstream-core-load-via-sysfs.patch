@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Myles Liu <lyx981mike@gmail.com>
+Date: Mon, 28 Dec 2026 20:25:29 -0800
+Subject: [PATCH 4/8] nss-wifi-drv: expose upstream core load telemetry via
+ sysfs
+
+Reuse upstream's nss_core_load reporting and expose a read-only sysfs load attribute for unprivileged readers (LuCI widgets and collectd).
+---
+ .../kernel/nss-wifi-drv/files/nss-wifi.init   |  5 +++
+ package/kernel/nss-wifi-drv/src/nss_core.c    | 38 +++++++++++++++++++
+ 2 files changed, 43 insertions(+)
+
+diff --git a/package/kernel/nss-wifi-drv/files/nss-wifi.init b/package/kernel/nss-wifi-drv/files/nss-wifi.init
+index 4be37341d6..c9152bd370 100755
+--- a/package/kernel/nss-wifi-drv/files/nss-wifi.init
++++ b/package/kernel/nss-wifi-drv/files/nss-wifi.init
+@@ -73,6 +73,11 @@ start_service() {
+ 	# on this image carries none, so anything to be varied between boots is
+ 	# written here:
+ 	#   uci add_list nss-wifi.general.param='payloads=32768'
++	# Enable upstream NSS core load reporting for LuCI/collectd unless
++	# overridden via nss-wifi.general.param (e.g. load=0).
++	[ -w /sys/module/nss_wifi_drv/parameters/load ] &&
++		echo 1 > /sys/module/nss_wifi_drv/parameters/load 2>/dev/null || true
++
+ 	fw=$(uci -q get nss-wifi.general.firmware) &&
+ 		printf %s "$fw" > /sys/module/nss_wifi_drv/parameters/firmware
+ 	for param in $(uci -q get nss-wifi.general.param); do
+diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
+index 357e80f7bd..0986ada85e 100644
+--- a/package/kernel/nss-wifi-drv/src/nss_core.c
++++ b/package/kernel/nss-wifi-drv/src/nss_core.c
+@@ -1496,6 +1496,41 @@ static int nss_load_report_set(void *data, u64 val)
+ DEFINE_DEBUGFS_ATTRIBUTE(nss_load_report_fops, nss_load_report_get,
+ 			 nss_load_report_set, "%llu\n");
+ 
++static ssize_t load_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	struct nss_core *core = dev_get_drvdata(dev);
++	struct nss_core_load *l = &core->load;
++	u64 freq_hz = (u64)READ_ONCE(l->khz) * 1000;
++	u32 pct = 0, min_pct = 0, max_pct = 0;
++
++	if (!READ_ONCE(core->running))
++		return sysfs_emit(buf, "running: 0\n");
++
++	if (READ_ONCE(l->windows)) {
++		pct = READ_ONCE(l->pct);
++		min_pct = READ_ONCE(l->min);
++		max_pct = READ_ONCE(l->max);
++	}
++
++	return sysfs_emit(buf,
++			  "running: 1\n"
++			  "reports: %d\n"
++			  "freq_hz: %llu\n"
++			  "load_pct: avg %u min %u max %u\n",
++			  READ_ONCE(l->on), freq_hz, pct, min_pct, max_pct);
++}
++static DEVICE_ATTR_RO(load);
++
++static struct attribute *nss_sysfs_attrs[] = {
++	&dev_attr_load.attr,
++	NULL,
++};
++
++static const struct attribute_group nss_sysfs_group = {
++	.attrs = nss_sysfs_attrs,
++};
++
+ static int nss_mesh_show(struct seq_file *s, void *unused)
+ {
+ 	nss_mesh_print(s);
+@@ -1698,6 +1733,9 @@ static int nss_probe(struct platform_device *pdev)
+ 	core->edma_stale = true;
+ 
+ 	platform_set_drvdata(pdev, core);
++	ret = devm_device_add_group(dev, &nss_sysfs_group);
++	if (ret)
++		dev_warn(dev, "sysfs load attribute failed: %d\n", ret);
+ 	nss_wifili_bind(core);
+ 	nss_flow_bind(core);
+ 	nss_mc_bind(core);

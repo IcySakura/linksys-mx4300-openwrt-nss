@@ -377,5 +377,11 @@ jobs:
           if [ -n "$n" ]; then
             gh issue comment "$n" --body-file held.md
           else
-            gh issue create --title "Upstream held back: ${HELD_RELEASE}" --label upstream-held --body-file held.md
+            url=$(gh issue create --title "Upstream held back: ${HELD_RELEASE}" --label upstream-held --body-file held.md)
+            new_n=${url##*/}
+            gh issue list --state open --label upstream-held --json number --jq '.[].number' |
+              while read -r old_n; do
+                [ "$old_n" = "$new_n" ] && continue
+                gh issue close "$old_n" --comment "Superseded by #${new_n} (${HELD_RELEASE})." || true
+              done
           fi

@@ -1,16 +1,15 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Myles Liu <lyx981mike@gmail.com>
 Date: Thu, 26 Nov 2026 13:35:20 -0800
-Subject: [PATCH 7/7] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
+Subject: [PATCH 7/8] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
  and C2C
 
 ---
  package/kernel/nss-wifi-drv/Makefile          |    1 +
- .../nss-wifi-drv/files/nss-wifi.flowtable     |   13 +-
  .../kernel/nss-wifi-drv/files/nss-wifi.init   |   11 +
  package/kernel/nss-wifi-drv/src/Makefile      |    6 +-
  package/kernel/nss-wifi-drv/src/nss_core.c    |   34 +-
- package/kernel/nss-wifi-drv/src/nss_flow.c    |  121 +-
+ package/kernel/nss-wifi-drv/src/nss_flow.c    |  119 +-
  package/kernel/nss-wifi-drv/src/nss_fw.h      |   19 +-
  package/kernel/nss-wifi-drv/src/nss_ipsec.c   | 2605 +++++++++++++++++
  package/kernel/nss-wifi-drv/src/nss_ipsec.h   |   46 +
@@ -18,12 +17,12 @@ Subject: [PATCH 7/7] nss-wifi-drv: add inline IPsec offload on Core 1 via XFRM
  package/kernel/nss-wifi-drv/src/nss_ring.c    |   10 +-
  target/linux/qualcommax/ipq807x/config-7.3    |    1 +
  .../linux/qualcommax/ipq807x/config-default   |    1 +
- 13 files changed, 2820 insertions(+), 57 deletions(-)
+ 12 files changed, 2806 insertions(+), 56 deletions(-)
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.c
  create mode 100644 package/kernel/nss-wifi-drv/src/nss_ipsec.h
 
 diff --git a/package/kernel/nss-wifi-drv/Makefile b/package/kernel/nss-wifi-drv/Makefile
-index 75f8687c6e..9b36a5301c 100644
+index 5810df2090..472a2d5ac7 100644
 --- a/package/kernel/nss-wifi-drv/Makefile
 +++ b/package/kernel/nss-wifi-drv/Makefile
 @@ -14,6 +14,7 @@ define KernelPackage/nss-wifi-drv
@@ -34,35 +33,11 @@ index 75f8687c6e..9b36a5301c 100644
    FILES:=$(PKG_BUILD_DIR)/nss-wifi-drv.ko
  endef
  
-diff --git a/package/kernel/nss-wifi-drv/files/nss-wifi.flowtable b/package/kernel/nss-wifi-drv/files/nss-wifi.flowtable
-index e5a8dac4ab..b47ac438b9 100644
---- a/package/kernel/nss-wifi-drv/files/nss-wifi.flowtable
-+++ b/package/kernel/nss-wifi-drv/files/nss-wifi.flowtable
-@@ -20,7 +20,18 @@ esac
- 
- for dev in $(ubus call network.interface dump 2>/dev/null |
- 	     jsonfilter -e '@.interface[@.up=true].l3_device' | sort -u); do
--	[ "$(cat "/sys/class/net/$dev/type" 2>/dev/null)" = 519 ] || continue
-+	type=$(cat "/sys/class/net/$dev/type" 2>/dev/null)
-+	case "$type" in
-+	519) ;;
-+	65534)
-+		# Include L3 XFRM tunnel devices (e.g. xfrm0) for Core 1 IPsec offload.
-+		grep -qs '^DEVTYPE=xfrm$' "/sys/class/net/$dev/uevent" 2>/dev/null ||
-+			ubus call network.interface dump 2>/dev/null |
-+			jsonfilter -e '@.interface[@.up=true && @.proto="xfrm"].l3_device' |
-+			grep -qx "$dev" || continue
-+		;;
-+	*) continue ;;
-+	esac
- 	case "$ft" in
- 	*"\"$dev\""*) continue ;;
- 	esac
 diff --git a/package/kernel/nss-wifi-drv/files/nss-wifi.init b/package/kernel/nss-wifi-drv/files/nss-wifi.init
-index 4be37341d6..d159d9e57f 100755
+index c9152bd370..64d9fce642 100755
 --- a/package/kernel/nss-wifi-drv/files/nss-wifi.init
 +++ b/package/kernel/nss-wifi-drv/files/nss-wifi.init
-@@ -130,6 +130,17 @@ start_service() {
+@@ -135,6 +135,17 @@ start_service() {
  		return 0
  	}
  
@@ -81,7 +56,7 @@ index 4be37341d6..d159d9e57f 100755
  	# the bring-up, not when the core reports itself started: a hang
  	# arrives after that, and clearing before it turns one bad boot into
 diff --git a/package/kernel/nss-wifi-drv/src/Makefile b/package/kernel/nss-wifi-drv/src/Makefile
-index 13f156d63d..927fb8e1c1 100644
+index dee0549fb1..93de4eaf0a 100644
 --- a/package/kernel/nss-wifi-drv/src/Makefile
 +++ b/package/kernel/nss-wifi-drv/src/Makefile
 @@ -1,8 +1,8 @@
@@ -89,18 +64,18 @@ index 13f156d63d..927fb8e1c1 100644
  
 -nss-wifi-drv-objs := nss_bridge.o nss_core.o nss_crypto.o nss_flow.o nss_mc.o \
 -		     nss_meminfo.o nss_mesh.o nss_msg.o nss_phys.o \
--		     nss_redir.o nss_ring.o nss_wifili.o
+-		     nss_redir.o nss_ring.o nss_wifili.o nss_xlat.o
 +nss-wifi-drv-objs := nss_bridge.o nss_core.o nss_crypto.o nss_flow.o \
 +		     nss_ipsec.o nss_mc.o nss_meminfo.o nss_mesh.o nss_msg.o \
-+		     nss_phys.o nss_redir.o nss_ring.o nss_wifili.o
++		     nss_phys.o nss_redir.o nss_ring.o nss_wifili.o nss_xlat.o
  
  ccflags-y += -I$(src)/include
  ccflags-y += -DCONFIG_NSS_WIFI_DRV=1
 diff --git a/package/kernel/nss-wifi-drv/src/nss_core.c b/package/kernel/nss-wifi-drv/src/nss_core.c
-index 588b0a0c00..ea4c9a0171 100644
+index 427861f766..a8d7e6b81b 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_core.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_core.c
-@@ -37,6 +37,7 @@
+@@ -36,6 +36,7 @@
  
  #include "nss_drv.h"
  #include "nss_crypto.h"
@@ -108,7 +83,7 @@ index 588b0a0c00..ea4c9a0171 100644
  
  /* Core control registers, in the "nphys" range. */
  #define NSS_CORE_RESET_CTRL		0x0004
-@@ -558,8 +559,10 @@ static void nss_core_halt(struct nss_core *core)
+@@ -556,8 +557,10 @@ static void nss_core_halt(struct nss_core *core)
  	if (peer)
  		WRITE_ONCE(peer->c2c_ready, false);
  
@@ -120,7 +95,7 @@ index 588b0a0c00..ea4c9a0171 100644
  
  	if (core->id == 0)
  		qca_ppe_fw_carrier_set(core->conduit, NULL);
-@@ -1296,8 +1299,8 @@ static void nss_core_restart(struct work_struct *work)
+@@ -1347,8 +1350,8 @@ static void nss_core_restart(struct work_struct *work)
  			ret = nss_core_boot(core);
  	if (!ret && READ_ONCE(core->running)) {
  		nss_c2c_try_setup();
@@ -131,7 +106,7 @@ index 588b0a0c00..ea4c9a0171 100644
  	}
  	/* After a fault the radios' interfaces are registered with the dead
  	 * instance; after a WLAN reset they are about to register again.
-@@ -1352,8 +1355,8 @@ static int nss_boot_set(void *data, u64 val)
+@@ -1403,8 +1406,8 @@ static int nss_boot_set(void *data, u64 val)
  
  	nss_c2c_try_setup();
  
@@ -142,7 +117,7 @@ index 588b0a0c00..ea4c9a0171 100644
  
  	if (core->id == 0) {
  		nss_phys_arm_ports(core);
-@@ -1816,6 +1819,13 @@ static int nss_crypto_show(struct seq_file *s, void *unused)
+@@ -1794,6 +1797,13 @@ static int nss_crypto_show(struct seq_file *s, void *unused)
  }
  DEFINE_SHOW_ATTRIBUTE(nss_crypto);
  
@@ -156,8 +131,8 @@ index 588b0a0c00..ea4c9a0171 100644
  static void nss_aux_clocks_put(void *data)
  {
  	struct nss_core *core = data;
-@@ -2039,9 +2049,12 @@ static int nss_probe(struct platform_device *pdev)
- 	debugfs_create_file("load", 0400, core->debugfs, core, &nss_load_fops);
+@@ -2019,9 +2029,12 @@ static int nss_probe(struct platform_device *pdev)
+ 			    &nss_load_report_fops);
  	debugfs_create_file("c2c", 0600, core->debugfs, core, &nss_c2c_fops);
  
 -	if (core->id == 1)
@@ -170,14 +145,14 @@ index 588b0a0c00..ea4c9a0171 100644
  
  	if (core->id == 0) {
  		debugfs_create_file("wifili_start", 0400, core->debugfs, core,
-@@ -2131,12 +2144,18 @@ static int __init nss_module_init(void)
+@@ -2126,12 +2139,18 @@ static int __init nss_module_init(void)
  	if (ret)
- 		goto mc;
+ 		goto xlat;
  
 -	ret = platform_driver_register(&nss_driver);
 +	ret = nss_ipsec_init();
  	if (ret)
- 		goto redir;
+ 		goto vlan;
  
 +	ret = platform_driver_register(&nss_driver);
 +	if (ret)
@@ -187,19 +162,19 @@ index 588b0a0c00..ea4c9a0171 100644
  
 +ipsec:
 +	nss_ipsec_exit();
- redir:
- 	nss_redir_exit();
- mc:
-@@ -2151,6 +2170,7 @@ module_init(nss_module_init);
+ vlan:
+ 	nss_wifili_vlan_exit();
+ xlat:
+@@ -2152,6 +2171,7 @@ module_init(nss_module_init);
  static void __exit nss_module_exit(void)
  {
  	platform_driver_unregister(&nss_driver);
 +	nss_ipsec_exit();
- 	nss_redir_exit();
- 	nss_wifili_me_exit();
- 	nss_mesh_exit();
+ 	nss_wifili_vlan_exit();
+ 	nss_xlat_exit();
+ 	nss_bridge_exit();
 diff --git a/package/kernel/nss-wifi-drv/src/nss_flow.c b/package/kernel/nss-wifi-drv/src/nss_flow.c
-index 3583b58957..ed745b3a5b 100644
+index 7d77a5a311..62d52db79e 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_flow.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_flow.c
 @@ -38,6 +38,7 @@
@@ -230,18 +205,17 @@ index 3583b58957..ed745b3a5b 100644
  	/* A mesh device is bound to two nodes; flows go to the one that
  	 * builds the mesh header.
  	 */
-@@ -352,7 +359,8 @@ static bool nss_flow_is_wireless(int ifindex)
-  */
+@@ -353,7 +360,7 @@ static bool nss_flow_is_wireless(int ifindex)
  static bool nss_flow_is_ours(int ifindex)
  {
--	return nss_flow_is_wireless(ifindex) || nss_redir_bound(ifindex);
-+	return nss_flow_is_wireless(ifindex) || nss_redir_bound(ifindex) ||
-+	       nss_ipsec_owns(ifindex);
+ 	return nss_flow_is_wireless(ifindex) || nss_redir_bound(ifindex) ||
+-	       nss_xlat_bound(ifindex);
++	       nss_xlat_bound(ifindex) || nss_ipsec_owns(ifindex);
  }
  
- /* Why an offer was not taken, and the detail nss_flow_reject_at() records. */
-@@ -461,6 +469,20 @@ static int nss_flow_parse_dir(struct nss_core *core, struct nss_flow_dir *d,
- 			ether_addr_copy(eth.h_source, out->dev_addr);
+ /* The interface @ifindex is in a rule of one family. A CLAT is the
+@@ -487,6 +494,20 @@ static int nss_flow_parse_dir(struct nss_core *core, struct nss_flow_dir *d,
+ 			ether_addr_copy(eth.h_source, nss_xlat_mac);
  	}
  
 +	/* An L3 XFRM device carries no link-layer address; supply a valid
@@ -261,7 +235,7 @@ index 3583b58957..ed745b3a5b 100644
  	if (!is_valid_ether_addr(eth.h_dest))
  		return nss_flow_refuse(w, NSS_FLOW_REJECT_NO_MAC, -EOPNOTSUPP, 0);
  
-@@ -950,43 +972,51 @@ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
+@@ -976,43 +997,51 @@ static int nss_flow_send_v6(struct nss_core *core, struct nss_flow_entry *e,
  
  static void nss_flow_withdraw(struct nss_core *core, struct nss_flow_entry *e)
  {
@@ -347,7 +321,7 @@ index 3583b58957..ed745b3a5b 100644
  }
  
  /* The receive poll may still be adding a record to the connection. */
-@@ -1148,6 +1178,20 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
+@@ -1174,6 +1203,20 @@ static int nss_flow_replace(struct nss_core *core, struct flow_cls_offload *f)
  		goto drop;
  	}
  
@@ -368,7 +342,7 @@ index 3583b58957..ed745b3a5b 100644
  	ret = e->v6 ? nss_flow_send_v6(core, e, flow->ct, &fw_err) :
  		      nss_flow_send_v4(core, e, flow->ct, &fw_err);
  	if (ret) {
-@@ -1398,6 +1442,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+@@ -1426,6 +1469,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
  		    reason != NSS_IPV4_RULE_SYNC_REASON_EVICT &&
  		    reason != NSS_IPV4_RULE_SYNC_REASON_DESTROY)
  			return;
@@ -377,7 +351,7 @@ index 3583b58957..ed745b3a5b 100644
  		fp = m4->msg.conn_stats.flow_rx_packet_count;
  		fb = m4->msg.conn_stats.flow_rx_byte_count;
  		rp = m4->msg.conn_stats.return_rx_packet_count;
-@@ -1412,6 +1458,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
+@@ -1440,6 +1485,8 @@ void nss_flow_notify(const struct nss_cmn_msg *ncm, u32 len)
  		    reason != NSS_IPV6_RULE_SYNC_REASON_EVICT &&
  		    reason != NSS_IPV6_RULE_SYNC_REASON_DESTROY)
  			return;
@@ -386,22 +360,21 @@ index 3583b58957..ed745b3a5b 100644
  		fp = m6->msg.conn_stats.flow_rx_packet_count;
  		fb = m6->msg.conn_stats.flow_rx_byte_count;
  		rp = m6->msg.conn_stats.return_rx_packet_count;
-@@ -1717,7 +1765,8 @@ static int nss_flow_indr_cb(struct net_device *dev, struct Qdisc *sch,
- 			    void *type_data, void *data,
- 			    void (*cleanup)(struct flow_block_cb *block_cb))
- {
--	if (!dev || type != TC_SETUP_FT || dev->type != ARPHRD_RAWIP)
-+	if (!dev || type != TC_SETUP_FT ||
-+	    (dev->type != ARPHRD_RAWIP && !nss_ipsec_is_xfrm_dev(dev)))
+@@ -1755,7 +1802,7 @@ static int nss_flow_indr_cb(struct net_device *dev, struct Qdisc *sch,
+ 	/* A CLAT's unbind may come after it left the translator's table, and
+ 	 * finds no block of ours if it was never one.
+ 	 */
+-	if (dev->type != ARPHRD_RAWIP &&
++	if (dev->type != ARPHRD_RAWIP && !nss_ipsec_is_xfrm_dev(dev) &&
+ 	    !(dev->type == ARPHRD_NONE &&
+ 	      (f->command == FLOW_BLOCK_UNBIND || nss_xlat_known(dev))))
  		return -EOPNOTSUPP;
- 
- 	return nss_flow_block(dev, type_data, sch, data, cleanup);
 diff --git a/package/kernel/nss-wifi-drv/src/nss_fw.h b/package/kernel/nss-wifi-drv/src/nss_fw.h
-index e3ebaf0fb0..5f5bdbd223 100644
+index c4e1b67f19..1a18392b1d 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_fw.h
 +++ b/package/kernel/nss-wifi-drv/src/nss_fw.h
-@@ -66,6 +66,11 @@ enum nss_dynamic_interface_type {
- 	NSS_DYNAMIC_INTERFACE_TYPE_WIFILI_INTERNAL = 19,
+@@ -68,6 +68,11 @@ enum nss_dynamic_interface_type {
+ 	NSS_DYNAMIC_INTERFACE_TYPE_MAP_T_OUTER = 21,
  	NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_N2H = 32,
  	NSS_DYNAMIC_INTERFACE_TYPE_GENERIC_REDIR_H2N = 33,
 +	NSS_DYNAMIC_INTERFACE_TYPE_IPSEC_CMN_INNER = 46,
@@ -411,8 +384,8 @@ index e3ebaf0fb0..5f5bdbd223 100644
 +	NSS_DYNAMIC_INTERFACE_TYPE_IPSEC_CMN_REDIRECT = 50,
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFILI_EXTERNAL0 = 61,
  	NSS_DYNAMIC_INTERFACE_TYPE_WIFILI_EXTERNAL1 = 62,
- 	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_MESH_INNER = 70,
-@@ -164,9 +169,10 @@ struct nss_accel_mode_cfg {
+ 	NSS_DYNAMIC_INTERFACE_TYPE_WIFI_EXT_VDEV_WDS = 66,
+@@ -168,9 +173,10 @@ struct nss_accel_mode_cfg {
  #define NSS_IPV4_RULE_SYNC_REASON_DESTROY	3
  #define NSS_IPV4_DR_NO_CONNECTION_ENTRY_ERROR	5
  
@@ -426,7 +399,7 @@ index e3ebaf0fb0..5f5bdbd223 100644
  
  #define NSS_IPV4_RULE_CREATE_CONN_VALID		0x001
  #define NSS_IPV4_RULE_CREATE_TCP_VALID		0x002
-@@ -197,9 +203,10 @@ struct nss_accel_mode_cfg {
+@@ -201,9 +207,10 @@ struct nss_accel_mode_cfg {
  #define NSS_IPV6_RULE_SYNC_REASON_DESTROY	3
  #define NSS_IPV6_DR_NO_CONNECTION_ENTRY_ERROR	5
  
@@ -3125,7 +3098,7 @@ index bc3aab2aec..2eb38b6697 100644
  	return nss_wifili_probe(core, s);
  }
 diff --git a/package/kernel/nss-wifi-drv/src/nss_ring.c b/package/kernel/nss-wifi-drv/src/nss_ring.c
-index c77cc43908..43075e864c 100644
+index 1854166510..29fb170767 100644
 --- a/package/kernel/nss-wifi-drv/src/nss_ring.c
 +++ b/package/kernel/nss-wifi-drv/src/nss_ring.c
 @@ -23,6 +23,7 @@
@@ -3136,7 +3109,7 @@ index c77cc43908..43075e864c 100644
  
  #define NSS_NAPI_WEIGHT		64
  #define NSS_REFILL_BATCH	64
-@@ -180,6 +181,7 @@ static void nss_notify_recv(struct nss_core *core,
+@@ -251,6 +252,7 @@ static void nss_notify_recv(struct nss_core *core,
  	nss_core_load_notify(core, ncm, desc->payload_len);
  	nss_c2c_notify(core, ncm, desc->payload_len);
  	nss_crypto_notify(core, ncm, desc->payload_len);
@@ -3144,7 +3117,7 @@ index c77cc43908..43075e864c 100644
  
  	if (core->id != 0)
  		return;
-@@ -234,7 +236,7 @@ int nss_data_send(struct nss_core *core, struct sk_buff *skb, u32 if_num,
+@@ -306,7 +308,7 @@ int nss_data_send(struct nss_core *core, struct sk_buff *skb, u32 if_num,
  {
  	struct nss_if_mem_map *map = core->if_map;
  	struct nss_h2n_ring *ring;
@@ -3153,26 +3126,26 @@ index c77cc43908..43075e864c 100644
  	enum dma_data_direction dir = bidir ? DMA_BIDIRECTIONAL : DMA_TO_DEVICE;
  	struct h2n_descriptor *desc;
  	dma_addr_t dma;
-@@ -792,7 +794,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
+@@ -864,7 +866,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
  				 * firmware did not route comes back in its own
  				 * buffer, as a packet rather than a completion.
  				 */
--				if (nss_redir_recv(owner, desc, skb))
+-				if (nss_redir_recv(owner, desc, skb) ||
 +				if (nss_ipsec_recv(core, napi, desc, skb) ||
-+				    nss_redir_recv(owner, desc, skb))
++				    nss_redir_recv(owner, desc, skb) ||
+ 				    nss_xlat_recv(owner, desc, skb))
  					goto next;
  				dma_unmap_single(owner->dev, NSS_SKB_CB(skb)->dma,
- 						 skb_end_pointer(skb) - skb->head,
-@@ -814,7 +817,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
+@@ -887,7 +890,8 @@ static int nss_poll_n2h(struct napi_struct *napi, int budget)
  				atomic_dec(&owner->buffers_queued);
  				if (owner != core)
  					peer_reclaimed = true;
 -				if (nss_redir_recv(core, desc, skb) ||
 +				if (nss_ipsec_recv(core, napi, desc, skb) ||
 +				    nss_redir_recv(core, desc, skb) ||
+ 				    nss_xlat_recv(core, desc, skb) ||
  				    nss_mesh_recv(core, napi, desc, skb) ||
- 				    nss_data_recv(core, napi, desc, skb))
- 					goto next;
+ 				    nss_vdev_ext_recv(core, napi, desc, skb) ||
 diff --git a/target/linux/qualcommax/ipq807x/config-7.3 b/target/linux/qualcommax/ipq807x/config-7.3
 index 1c2d67ff49..b639f104a7 100644
 --- a/target/linux/qualcommax/ipq807x/config-7.3
